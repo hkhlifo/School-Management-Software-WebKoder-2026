@@ -1,0 +1,61 @@
+{
+  "scope": {
+    "target": "Synthetic offline invoice screenshot",
+    "authorization": "Synthetic fixture only",
+    "allowed_origins": [],
+    "roles": [
+      "demo viewer"
+    ],
+    "environment": "offline",
+    "exclusions": [
+      "live access"
+    ]
+  },
+  "modules": [
+    {
+      "id": "M-001",
+      "name": "Invoices",
+      "status": "PARTIAL",
+      "coverage": "One synthetic screen"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "E-001",
+      "kind": "fixture",
+      "locator": "examples/fixture.md#invoice-screen",
+      "observation": "Invoice list shows Total column",
+      "scope": "synthetic demo viewer"
+    }
+  ],
+  "claims": [
+    {
+      "id": "C-001",
+      "module_id": "M-001",
+      "status": "VERIFIED",
+      "statement": "Invoice list shows a Total column in the synthetic screen.",
+      "evidence_ids": [
+        "E-001"
+      ]
+    },
+    {
+      "id": "C-002",
+      "module_id": "M-001",
+      "status": "UNKNOWN",
+      "statement": "Storage schema is unknown.",
+      "evidence_ids": [],
+      "unknown_id": "U-001"
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "U-001",
+      "module_id": "M-001",
+      "question": "What is the physical storage schema?"
+    }
+  ],
+  "checkpoint": {
+    "next_module": null,
+    "notes": "Only synthetic fixture was reviewed."
+  }
+}

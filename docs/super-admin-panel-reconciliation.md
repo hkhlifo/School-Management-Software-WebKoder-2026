@@ -1,0 +1,80 @@
+# Super Admin panel reconciliation
+
+Reviewed 9 December 2026 against the screen recording, the two current applications, [Integration Bridge Audit](../integration-bridge-audit.md), and [Multi-Tenant SaaS 3.0 report](../multi-tenant-saas-final-implementation-report.md).
+
+## Recording and prior reports
+
+| Observation | Evidence and conclusion |
+| --- | --- |
+| School counts diverge | At the start, Panel A shows zero schools. After onboarding it shows EDU-001. Near 1:52, Panel B shows two schools, EDU-001 and XYZ-01. This matches the bridge's one-way provisioning. The recording does not establish how XYZ-01 was originally created. |
+| ₹5,000 collected versus ₹0 platform revenue | Panel A shows ₹15,000 agreed, ₹5,000 collected and ₹10,000 outstanding. Panel B's revenue is the sum of paid ERP subscription invoices. The initial A payment creates a standalone ledger entry and no ERP invoice. Both totals can therefore be accurate within their respective stores. |
+| Wrong ERP login tenant | Around 1:01, the address bar shows `localhost:3000/login` without a query. The recording then shows the existing school login and ERP dashboard. Both current handover components generate `/login?school=EDU-001`. The current login page consults remembered storage only when there is no URL school or recognized subdomain. The recording establishes the wrong-school outcome on the bare route. It leaves the navigation that dropped or omitted the parameter unconfirmed. |
+| EDU-001 first login | The recording shows credential issuance. It does not establish that the EDU-001 admin signed in, received the first-login prompt, or changed the temporary password. |
+| Theme | Both dashboards are light in this recording. The reported dark-theme regression did not reproduce. |
+
+The Integration Bridge Audit correctly describes the separate stores and the A-to-ERP mapping. The SaaS report documents B's own control plane and billing surfaces. Taken together, the reports explain the overlap. Neither establishes current bidirectional sync or a shared identity.
+
+## Routes, features and history
+
+| Surface | A · standalone control plane | B · ERP control plane |
+| --- | --- | --- |
+| Frontend | `localhost:3001/login` and dashboard `/` with onboarding, credential, lifecycle and ledger dialogs | `localhost:3000/super-admin/login`, command center `/super-admin`, plus `/tenants`, `/plans` and `/audit` under that prefix |
+| API and storage | Standalone service on 8001. `/api/v1/super-admin` exposes `/auth/{login,me,logout}`, school list and onboarding, credential rescue, status, deletion, balance-sheet summary, fee agreements and payment history/entry. Primary database is `super_admin_db`. An independent bridge connection writes to ERP. | ERP service on 8000. Same API prefix and auth paths, with telemetry, tenant listing and detail, onboarding, password reset, status, deletion, plans, invoices and audit. Primary database is `sms_db`. The ERP frontend rewrites `/api/v1` to that service. |
+| Duplicated operator actions | Owner sign-in, sign-out and session verification, school listing and search, onboarding and credential handover, admin password reset, suspension/reactivation, deboarding and permanent deletion, billing summaries and payment entry | Same operator actions with different tenant statuses and billing records. B also has plan configuration, subscription expiry and renewals, school/user counts and global audit. A has negotiated fees, payment history and outstanding-balance totals. |
+| Session | `educore_sa_token`, host-only, `HttpOnly`, `SameSite=Lax`, secure in production. A's API accepts its signed JWT via cookie or Bearer and checks the current token version from its DB. The development frontend rewrites API calls and has a same-origin loopback form endpoint. | `super_admin_token`, host-only, `HttpOnly`, `SameSite` configurable (Lax default), secure in production. Issuer `school-erp`, audience `super-admin`, separate signing key or a derivation of the ERP key, 12-hour expiry. API accepts cookie or Bearer and checks credential version. ERP school sign-in ordinarily uses `access_token`. Cookies on `localhost` are scoped by host and path, so these distinct names matter across ports. |
+
+Sources: [A auth](../super_admin/backend/app/api/auth.py), [A schools](../super_admin/backend/app/api/schools.py), [A payments](../super_admin/backend/app/api/payments.py), [A dev rewrite](../super_admin/frontend/next.config.ts), [A form endpoint](../super_admin/frontend/src/app/auth/local-sign-in/route.ts), [B routes](../frontend/src/app/(super-admin)/super-admin/layout.tsx), [B rewrite](../frontend/next.config.mjs), [B auth](../backend/app/api/v1/super_admin/auth.py), [B cookie settings](../backend/app/core/config.py).
+
+**Git attribution.** `git log --all -- frontend backend super_admin` and `git ls-files` show no committed history for the current directories. `git blame` cannot find either dashboard at HEAD. The tracked older Node ERP contains `apps/api/src/platform/platform.controller.ts` in baseline `299b1c6`, authored by EduERP Dev on 21 October 2026. That is a predecessor only. The author and introduction date of each current panel and feature require the original commits.
+
+## Owner identity and clean sessions
+
+- **A** reads the owner from `super_admin_db.super_admins`. Startup seeds the normalized configured email and password when that email is absent. Changing the bootstrap password alone leaves an existing row in place. Logout increments that row's `token_version`. [Bootstrap](../super_admin/backend/app/db/init_db.py), [authentication](../super_admin/backend/app/api/auth.py).
+- **B** reads `sms_db.users` with `user_type='super_admin'` and a null school ID. Its bootstrap and the rotation script are separate from A's startup. B logout increments `credential_version` and expires the host-only platform and ERP cookie names. [Bootstrap](../backend/app/cli/bootstrap_saas.py), [authentication](../backend/app/api/v1/super_admin/auth.py).
+- `set_super_admin.py` can set the same Argon2id password hash in both stores and increment their respective versions. It writes sequentially and has no cross-database transaction. A connection failure on one side can leave a split password and still produce exit status 0 if the other write succeeds. The recorded email appearing on both screens establishes the shared email only. No hash, password, or session token was exported for this report. [Rotation script](../backend/scripts/set_super_admin.py).
+
+## Panel B security review
+
+| Boundary | Source assessment |
+| --- | --- |
+| Authentication and authorization | All platform data operations use `require_super_admin`. The dependency verifies the isolated JWT signature, issuer and audience, role, null school/tenant claims, active platform user, and credential version. Login verifies the database password hash with dummy work for missing accounts and writes a platform login audit entry. |
+| Global scope and RLS | Platform operations deliberately run at global scope. The authenticated guard clears tenant context and sets transaction-local PostgreSQL configuration for platform access, with ORM tenant filtering disabled where required. In legacy routing, the login also enables platform bypass to locate the owner. With database principal routing enabled, login and platform requests use separately scoped database principals and the login lookup uses a restricted SQL function. Active database roles, grants and RLS policies on the recorded instance remain unverified. |
+| Tenant login | Unified login and legacy admin login refuse to issue a school session for `super_admin`. Teacher, student and parent login restrict roles to their own portals. Under principal routing, the school login SQL lookup also excludes platform owners. The legacy unified login still has a pre-auth global email lookup when the school code is absent. That makes legacy database and lookup isolation important even though the final role check rejects the platform account. |
+| CSRF and origin | B checks supplied Origin headers on the entire platform API prefix. Configure the exact platform frontend origin using `SUPER_ADMIN_ALLOWED_ORIGINS`. Otherwise it inherits exact generic ERP origins, which may grant more trust than intended. Requests without Origin proceed through auth, and the source has no separate CSRF token check for cookie-authenticated writes. Live proxy behavior and deployment origin settings remain unverified. |
+| Throttling | B uses the admin mode of the ERP throttle with a platform account namespace, account/IP windows, lockout and adaptive Turnstile. The admin CAPTCHA flow fails closed on provider errors. The lockout store fails closed outside development and falls back to memory in development. A's throttle uses process-local counters, so a multi-worker deployment needs shared enforcement to apply consistent limits. |
+| Cookies and token handling | The cookie names, token checks and B's dedicated audience separate owner sessions from tenant sessions. Login response bodies also contain bearer tokens. The frontend middleware is a routing guard and skips signature validation when no key is present in development. API enforcement remains the definitive check. In production, cookie flags, key configuration, proxy behavior, and session behavior require runtime confirmation. |
+
+Sources: [B guard](../backend/app/core/super_admin_deps.py), [ERP database session selection](../backend/app/db/session.py), [database principal validation](../backend/app/db/principal_sessions.py), [role-scoped SQL lookups](../backend/app/db/migrations/019_database_principals.py), [unified login](../backend/app/api/v1/auth.py), [legacy admin login](../backend/app/api/v1/admin/auth.py), [origin guard](../backend/app/main.py), [B throttle](../backend/app/core/login_throttle.py), [A throttle](../super_admin/backend/app/core/login_throttle.py), [frontend middleware](../frontend/src/middleware.ts).
+
+## Cross-panel synchronization
+
+| Operation | A → B | B → A |
+| --- | --- | --- |
+| Onboard | A writes its school, admin and optional opening payment. Bridge writes ERP school, tenant, admin, baseline school data and a default plan where needed. The ERP expiry is initialized from A's due date or current date plus 365 days. Opening payment stays in A. | B writes ERP school, tenant, initial admin, subscription terms and audit in ERP. A has no import path for a B-only school. |
+| Reset school administrator | A updates the ERP admin hash and forces the first-login password change, respecting school suspension. ERP credential version increments. | B resets the ERP user only. First-login password change likewise stays in ERP. A's saved credential metadata can drift. |
+| Suspend, reactivate, deboard/archive | A maps school status to ERP tenant status, ERP school activity and ERP admin account activity. A deboarding maps to ERP `ARCHIVED`. | B updates ERP tenant status and school activity. It does not update A, and B's status update does not reset the ERP admin account flags written by A. Conflicting actions can therefore show an active tenant while the admin account remains suspended. |
+| Delete | A attempts ERP user, tenant and school deletes, then removes its school, credentials and ledger. ERP foreign keys can prevent A's shorter delete path from removing schools with operational data. | B walks ERP-scoped records before deleting the ERP school/tenant. A retains its record. A's next startup backfill can recreate ERP school and tenant records for that retained school. |
+| Fee agreement, payments, plans, renewal | A payment and agreement changes stay in A. The bridge neither creates ERP invoices nor treats fee payment as renewal. A due dates can be copied into ERP at onboarding or backfill, outside the payment or agreement transaction. | B's plans and paid invoices stay in ERP. Renewal extends ERP expiry and can reactivate the ERP tenant without changing A's ledger, contract, due date or status. |
+
+The bridge commits its ERP transaction before A commits its separate transaction. Failures between commits can leave mismatched records. Startup replays onboarding for every A school. Its upsert can overwrite B status, suspension reason and subscription expiry, and A's saved admin contact and active flags can overwrite ERP values. The upsert preserves the hash of an existing ERP admin. The invoice table can therefore show a successful renewal while a later A startup sets the tenant expiry from A's due date. [Bridge](../super_admin/backend/app/services/erp_sync.py), [ERP tenant operations](../backend/app/api/v1/super_admin/tenants.py), [ERP revenue](../backend/app/api/v1/super_admin/telemetry.py).
+
+## Tenant login fix
+
+An explicit `school` (or `school_code`) is treated as a school code. Changing it resets the login form's school state. Remembered storage applies only when a URL school and tenant subdomain are absent. The form rejects cached or returned branding for a different canonical code, invalidates lookups when the operator changes the input, and keeps the explicit code available for submission when branding is unavailable. Bare URLs, subdomain slug resolution, and manual school selection remain supported. ERP branding resolves an exact school code before any coinciding slug. [Login page](../frontend/src/app/(auth)/login/page.tsx), [public branding service](../backend/app/services/school_branding.py), [browser regression](../frontend/tests/test_school_login_link_browser.py).
+
+## Verification
+
+- **ERP tenant link.** Chromium used fresh browser contexts seeded with remembered XYZ-01 state and an incorrect EDU-001 branding-cache entry. The real ERP login page selected EDU-001 and posted `school_code: EDU-001` with either matching branding or an intentionally mismatched lookup response. The backend responses were synthetic.
+- **Owner sign-in forms.** Both Super Admin login pages passed the existing clean-context browser regression for challenge retry and rejected session verification. Those tests intercept auth requests and do not validate the recorded owner's password.
+- **Automated checks.** ERP TypeScript passed. The public-school lookup and login-principal pytest files passed all 10 tests.
+- **Live account checks.** The configured localhost APIs on 8000/8001 and PostgreSQL on 5432 were unreachable from the test environment. Successful sign-in as the recorded owner on both portals and the EDU-001 admin's first-login password change remain unverified. No live credentials were entered or rotated.
+
+## Architecture decision
+
+| Option | Benefit | Trade-off |
+| --- | --- | --- |
+| A canonical, then redirect or retire B's operator UI | Preserves negotiated fees, payment history and the existing handover workflow. | Import XYZ-01 and other ERP-only tenants. Move or integrate B's plans, invoices and audit. Convert A's ERP bridge to durable, idempotent provisioning with explicit reconciliation. |
+| B canonical, then retire A | Keeps ERP tenant state, access, plans and audit in one control-plane database. Removes the need for a second tenant writer and owner credential store. | Migrate A's fee contracts, due dates and receipts, preserving transaction references and reconciled totals. Restore any A-specific workflows operators still need before cutover. |
+| Keep both with a strict synchronization contract | Preserves both workflows and can separate commercial operations from ERP operations. | Assign one authoritative writer per field and lifecycle operation. Define identity mapping, ledger rules, versioned events, retries, reconciliation and deletion tombstones. Leaves two deployments and the largest support burden. |
+
+The follow-up selected the standalone dashboard's visual layout with ERP control-plane features. The sole dashboard now lives at `/super-admin` in the ERP frontend. Port 3001 serves redirects, and plans and audit open within the ERP dashboard. The standalone database and backend remain available for historical records. Standalone fee agreements and receipts were not migrated into ERP subscription invoices.

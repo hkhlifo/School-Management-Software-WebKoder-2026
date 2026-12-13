@@ -1,0 +1,20 @@
+{
+  "scope": {
+    "target": "",
+    "authorization": "",
+    "allowed_origins": [],
+    "roles": [],
+    "environment": "",
+    "exclusions": [
+      "state-changing actions"
+    ]
+  },
+  "modules": [],
+  "evidence": [],
+  "claims": [],
+  "unknowns": [],
+  "checkpoint": {
+    "next_module": null,
+    "notes": ""
+  }
+}
