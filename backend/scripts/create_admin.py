@@ -22,9 +22,7 @@ async def create_or_reset_admin(
         email = "admin@school.edu"
 
     if not password:
-        if IS_PRODUCTION:
-            raise RuntimeError("ADMIN_PASSWORD or INITIAL_ADMIN_PASSWORD environment variable must be set in production.")
-        password = "DevAdminChangeMe!2025"
+        raise RuntimeError("Supply an administrator password explicitly or via INITIAL_ADMIN_PASSWORD or ADMIN_PASSWORD.")
 
     if IS_PRODUCTION:
         if password in {"admin123", "Admin@12345", "password", "DevAdminChangeMe!2025"} or len(password) < 12:

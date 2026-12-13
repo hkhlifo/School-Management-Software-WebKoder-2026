@@ -101,24 +101,24 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
+if settings.is_testing and not settings.is_production and not settings.JWT_SECRET_KEY:
+    settings.JWT_SECRET_KEY = secrets.token_hex(32)
+
+if not settings.JWT_SECRET_KEY or len(settings.JWT_SECRET_KEY) < 32 or settings.JWT_SECRET_KEY in (
+    "replace-with-64-char-csprng-hex-secret-key",
+    "sa_test_secret_key_32_bytes_minimum_length_hex",
+    "sa_dev_secret_key_32_bytes_minimum_length_hex",
+):
+    raise RuntimeError("FATAL: JWT_SECRET_KEY must be configured with a strong secret (at least 32 characters).")
+
 if settings.is_production:
-    if not settings.JWT_SECRET_KEY or len(settings.JWT_SECRET_KEY) < 32 or settings.JWT_SECRET_KEY in (
-        "sa_test_secret_key_32_bytes_minimum_length_hex",
-        "sa_dev_secret_key_32_bytes_minimum_length_hex",
-    ):
-        raise RuntimeError("FATAL: JWT_SECRET_KEY must be configured with a strong secret (at least 32 characters) in production.")
     if not settings.SUPER_ADMIN_EMAIL.strip():
         raise RuntimeError("FATAL: SUPER_ADMIN_EMAIL must be configured in production.")
     if (
-        settings.SUPER_ADMIN_PASSWORD in ("", "Admin@12345")
+        settings.SUPER_ADMIN_PASSWORD in ("", "Admin@12345", "CHANGE_ME_STRONG_PASSWORD_12_CHARS_MIN")
         or len(settings.SUPER_ADMIN_PASSWORD) < 13
     ):
         raise RuntimeError("FATAL: SUPER_ADMIN_PASSWORD must be configured with a secure non-default password (at least 13 characters) in production.")
-elif not settings.JWT_SECRET_KEY:
-    if settings.is_testing:
-        settings.JWT_SECRET_KEY = "sa_test_secret_key_32_bytes_minimum_length_hex"
-    else:
-        settings.JWT_SECRET_KEY = "sa_dev_secret_key_32_bytes_minimum_length_hex"
 
 if not settings.RATE_LIMIT_HMAC_SECRET.strip():
     if settings.is_production:

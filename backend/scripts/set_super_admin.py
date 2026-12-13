@@ -171,8 +171,8 @@ async def run(email: str, password: str, full_name: str) -> int:
     if not normalized_email or "@" not in normalized_email or "." not in normalized_email.split("@")[-1]:
         print("Error: Please provide a valid email address.", file=sys.stderr)
         return 1
-    if len(password) < 8:
-        print("Error: Password must be at least 8 characters long (12+ recommended for production).", file=sys.stderr)
+    if len(password) < 13 or password == "CHANGE_ME_STRONG_PASSWORD_12_CHARS_MIN":
+        print("Error: Password must be at least 13 characters long and must differ from the example password.", file=sys.stderr)
         return 1
 
     pw_hash = _ph.hash(password)

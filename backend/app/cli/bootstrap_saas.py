@@ -81,8 +81,8 @@ def _validate_bootstrap_inputs(
 
     if not email or "@" not in email or "." not in email.split("@")[-1]:
         raise ValueError("SUPER_ADMIN_EMAIL environment variable must be a valid email address.")
-    if not password or len(password) < 12:
-        raise ValueError("SUPER_ADMIN_INITIAL_PASSWORD must be provided and at least 12 characters long.")
+    if not password or len(password) < 13 or password == "CHANGE_ME_STRONG_PASSWORD_12_CHARS_MIN":
+        raise ValueError("SUPER_ADMIN_INITIAL_PASSWORD must be provided and at least 13 characters long and must differ from the example password.")
 
     return email, password
 
