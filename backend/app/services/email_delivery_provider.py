@@ -38,6 +38,8 @@ class EmailSubmission:
     body_text: str = field(repr=False)
     reply_to: str | None = field(default=None, repr=False)
     body_html: str | None = field(default=None, repr=False)
+    sender_name: str | None = field(default=None, repr=False)
+    provider_tenant: str | None = None
 
 
 @dataclass(frozen=True)

@@ -328,6 +328,7 @@ async def bulk_pg_env():
     try:
         async with AsyncSession(outbox_migration_engine) as migration_session, migration_session.begin():
             await outbox_migration.upgrade(migration_session)
+            await importlib.import_module("app.db.migrations.022_ses_sender_bindings").upgrade(migration_session)
     finally:
         await outbox_migration_engine.dispose()
     await mig_014.run_migration(database_url=mig_pg_url)

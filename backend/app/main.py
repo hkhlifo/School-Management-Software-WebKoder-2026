@@ -18,6 +18,8 @@ from app.api.v1.admin.audit import router as audit_router
 from app.api.v1.admin.auth import router as auth_router
 from app.api.v1.admin.certificates import router as admin_certificates_router
 from app.api.v1.admin.communications import router as admin_communications_router
+from app.api.v1.admin.email_senders import router as admin_email_senders_router
+from app.api.v1.ses_events import router as ses_events_router
 from app.api.v1.admin.dashboard import router as dashboard_router
 from app.api.v1.admin.principal import router as admin_principal_router
 from app.api.v1.admin.subjects import router as subjects_router
@@ -184,6 +186,7 @@ app.include_router(auth_router, prefix="/api/v1/admin")
 app.include_router(dashboard_router, prefix="/api/v1/admin")
 app.include_router(admin_certificates_router, prefix="/api/v1/admin")
 app.include_router(admin_communications_router, prefix="/api/v1/admin")
+app.include_router(admin_email_senders_router, prefix="/api/v1/admin")
 app.include_router(admin_principal_router, prefix="/api/v1/admin")
 app.include_router(subjects_router, prefix="/api/v1/admin")
 app.include_router(principal_router, prefix="/api/v1/principal")
@@ -206,6 +209,7 @@ app.include_router(student_router, prefix="/api/v1")
 app.include_router(parent_router, prefix="/api/v1")
 app.include_router(public_router, prefix="/api/v1")
 app.include_router(email_verification_router, prefix="/api/v1")
+app.include_router(ses_events_router, prefix="/api/v1")
 app.include_router(storage_router, prefix="/api/v1")
 app.include_router(super_admin_router, prefix="/api/v1")
 
