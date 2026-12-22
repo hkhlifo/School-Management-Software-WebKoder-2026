@@ -16,6 +16,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +52,11 @@ def get_email_verification_transport() -> EmailVerificationTransport:
     return UnconfiguredEmailVerificationTransport()
 
 
+def get_queue_verification_delivery() -> bool:
+    """With SES enabled, links go through the notification outbox and the school's SES identity."""
+    return os.environ.get("SES_ENABLED", "").strip() == "1"
+
+
 class CreateEmailVerificationChallengeRequest(BaseModel):
     school_id: Optional[str] = Field(default=None, max_length=50)
     guardian_profile_id: Optional[str] = Field(default=None, max_length=64)
@@ -61,9 +67,9 @@ class CreateEmailVerificationChallengeRequest(BaseModel):
 class CreateEmailVerificationChallengeResponse(BaseModel):
     school_id: str
     verification_id: str
-    challenge_id: str
+    challenge_id: Optional[str] = None
     status: str
-    expires_at: datetime
+    expires_at: Optional[datetime] = None
     delivery_dispatched: bool
     delivery_status: str
     delivery_provider: str
@@ -161,6 +167,7 @@ async def create_email_verification_challenge(
     ctx: Dict[str, Any] = Depends(require_roles(["admin", "super_admin", "principal", "parent"])),
     session: AsyncSession = Depends(get_db_session),
     transport: EmailVerificationTransport = Depends(get_email_verification_transport),
+    queue_delivery: bool = Depends(get_queue_verification_delivery),
 ) -> CreateEmailVerificationChallengeResponse:
     """Create a single-use email ownership verification challenge for an authorized caller."""
     caller_role = str(ctx.get("role") or "").strip().lower()
@@ -235,6 +242,7 @@ async def create_email_verification_challenge(
             issued_by_user_id=caller_user_id,
             issued_via=issued_via,
             client_ip=get_client_ip(request),
+            queue_delivery=queue_delivery,
         )
         return CreateEmailVerificationChallengeResponse(
             school_id=created.school_id,
