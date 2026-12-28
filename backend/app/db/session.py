@@ -19,7 +19,7 @@ from app.core.tenant_context import (
     resolve_active_school_id,
 )
 from app.db.principal_sessions import principal_routing_enabled, principal_session
-from app.db.runtime_security import resolve_runtime_database_url
+from app.db.runtime_security import resolve_runtime_database_url, transaction_pooler_connect_args
 from app.middleware.tenant import JWT_ALGORITHM, JWT_SECRET_KEY, get_current_school_id
 
 from sqlalchemy.pool import NullPool
@@ -34,6 +34,7 @@ engine_kwargs = {
     "pool_pre_ping": True,
     "echo": False,
     "hide_parameters": True,
+    "connect_args": transaction_pooler_connect_args(DATABASE_URL),
 }
 if IS_TESTING:
     engine_kwargs["poolclass"] = NullPool

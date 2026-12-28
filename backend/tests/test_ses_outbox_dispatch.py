@@ -5,7 +5,7 @@ import json
 import re
 
 import asyncpg
-from botocore.exceptions import ReadTimeoutError
+from botocore.exceptions import ClientError, ReadTimeoutError
 import pytest
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
@@ -44,6 +44,11 @@ class FakeSendClient:
         self.requests.append(request)
         if self.outcome == "timeout":
             raise ReadTimeoutError(endpoint_url="https://email.ap-south-1.amazonaws.com")
+        if self.outcome == "paused":
+            raise ClientError(
+                {"Error": {"Code": "SendingPausedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+                "SendEmail",
+            )
         return {"MessageId": f"ses-message-{len(self.requests)}"}
 
 
@@ -285,3 +290,51 @@ async def test_direct_request_is_queued_once_then_sent_through_the_outbox(rem_pg
 async def test_ses_adapter_cannot_serve_the_direct_verification_path():
     # EmailVerificationService.create_challenge sends before commit; SES is reachable only via the outbox.
     assert not hasattr(SesEmailDeliveryProvider, "send_verification_link")
+
+
+async def test_account_pause_reschedules_one_message_and_leaves_the_batch_queued(rem_pg_env, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "testing")
+    code = "ses-paused"
+    seeded = await _seed(rem_pg_env, code)
+    second = await _add_student_and_guardian(
+        rem_pg_env["mig_pg_url"], seeded["bundle"], adm_no=f"{code}-2", guardian_email=f"second@{code}.example"
+    )
+    context = bind_tenant_context(seeded["bundle"]["tenant_uuid"], code)
+    try:
+        async with rem_pg_env["session_factory"].begin() as session:
+            await _bind_gucs(session)
+            event = NotificationOutbox(
+                id=f"nout-{code}-2", school_id=code, event_type="EMAIL_VERIFICATION_INVITATION",
+                aggregate_type="email_verification_invitation", aggregate_id=f"evinv-{code}-2",
+                idempotency_key=f"{code}-invite-2",
+                payload_json={
+                    "schema_version": 1, "invitation_id": f"evinv-{code}-2",
+                    "guardian_profile_id": second["guardian_profile_id"],
+                },
+            )
+            session.add(event)
+            await session.flush()
+            session.add(EmailVerificationInvitation(
+                id=f"evinv-{code}-2", school_id=code, outbox_id=event.id, source="BULK_ADMIN",
+                guardian_profile_id=second["guardian_profile_id"],
+                normalized_email=f"second@{code}.example", idempotency_key=f"{code}-invite-2",
+            ))
+        client = FakeSendClient(outcome="paused")
+        processor = NotificationOutboxProcessor(
+            rem_pg_env["session_factory"], school_id=code, worker_id=f"w-{code}",
+            provider=SesEmailDeliveryProvider(SETTINGS, client=client),
+            simulation_database=make_url(rem_pg_env["run_pg_url"]).database,
+        )
+        assert await processor.run(limit=5) == 1
+        assert len(client.requests) == 1
+        async with rem_pg_env["session_factory"].begin() as session:
+            await _bind_gucs(session)
+            events = (await session.scalars(select(NotificationOutbox).order_by(NotificationOutbox.id))).all()
+            invitations = (await session.scalars(select(EmailVerificationInvitation))).all()
+            attempts = (await session.scalars(select(NotificationDelivery))).all()
+    finally:
+        reset_tenant_context(context)
+    assert [e.status for e in events] == ["PENDING", "PENDING"]
+    assert sorted(e.attempt_count for e in events) == [0, 1]
+    assert [(a.status, a.error_code) for a in attempts] == [("FAILED", "TEMPORARY_FAILURE")]
+    assert all(i.status != "FAILED" for i in invitations)

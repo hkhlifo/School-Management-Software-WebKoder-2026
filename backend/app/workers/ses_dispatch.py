@@ -24,10 +24,41 @@ import boto3
 from app.core.tenant_context import bind_tenant_context, reset_tenant_context
 from app.services.notification_outbox_processor import NotificationOutboxProcessor, live_ses_sending
 from app.services.ses_event_service import SesEventIntake, load_event_settings
-from app.services.ses_provider import SesEmailDeliveryProvider, load_ses_settings
+from app.services.ses_provider import (
+    SesEmailDeliveryProvider,
+    SesUnavailableError,
+    build_admin_clients,
+    check_readiness,
+    load_ses_settings,
+)
 from app.services.sns_verification import SnsVerificationError
 
 logger = logging.getLogger("app.workers.ses_dispatch")
+
+
+async def dispatch_budget(settings, *, ses_client, sts_client, allow_sandbox: bool) -> int:
+    """How many messages this pass may claim: the remaining SES 24-hour quota, or 0 to skip.
+
+    Dispatch runs only from the expected account, with sending enabled and production access.
+    In the sandbox SES rejects unverified recipients and the invitation fails permanently.
+    SES_ALLOW_SANDBOX=1 permits sandbox testing with verified recipients only.
+    """
+    try:
+        readiness = await check_readiness(settings, ses_client=ses_client, sts_client=sts_client)
+    except SesUnavailableError:
+        logger.warning("SES dispatch skipped: readiness check failed")
+        return 0
+    if not (readiness.ready and (readiness.production_access or allow_sandbox)):
+        logger.warning(
+            "SES dispatch skipped: account_matches=%s sending_enabled=%s production_access=%s",
+            readiness.account_matches, readiness.sending_enabled, readiness.production_access,
+        )
+        return 0
+    remaining = int(readiness.max_24_hour_send - readiness.sent_last_24_hours)
+    if remaining < 1:
+        logger.warning("SES dispatch skipped: 24-hour sending quota used")
+        return 0
+    return remaining
 
 
 def load_schools(raw: str) -> dict[UUID, str]:
@@ -43,18 +74,24 @@ def load_schools(raw: str) -> dict[UUID, str]:
     return schools
 
 
-async def run_once(provider: SesEmailDeliveryProvider, schools: dict[UUID, str], *, batch: int) -> dict[str, int]:
+async def run_once(
+    provider: SesEmailDeliveryProvider, schools: dict[UUID, str], *, batch: int, budget: int,
+) -> dict[str, int]:
+    """One pass over the schools. Claims never exceed budget, the remaining daily quota."""
     from app.db.session import AsyncSessionLocal
 
     counts: dict[str, int] = {}
     for tenant, school in schools.items():
+        if budget < 1:
+            break
         context = bind_tenant_context(tenant, school)
         try:
             processor = NotificationOutboxProcessor(
                 AsyncSessionLocal, school_id=school, worker_id=f"ses-{socket.gethostname()}-{os.getpid()}",
                 provider=provider,
             )
-            counts[school] = await processor.run(limit=batch)
+            counts[school] = await processor.run(limit=min(batch, budget))
+            budget -= counts[school]
         except Exception as exc:  # one school's failure must not stop the others
             logger.error("SES dispatch failed school=%s error=%s", school, type(exc).__name__)
             counts[school] = -1
@@ -105,13 +142,18 @@ async def main_async(once: bool) -> None:
     intake = SesEventIntake(event_settings) if queue_url else None
     sqs = boto3.session.Session(region_name=settings.region).client("sqs") if queue_url else None
     schools = load_schools(os.environ.get("SES_DISPATCH_SCHOOLS", "")) if live else {}
+    ses_admin, sts = build_admin_clients(settings) if live else (None, None)
+    allow_sandbox = os.environ.get("SES_ALLOW_SANDBOX", "").strip() == "1"
     batch = min(max(int(os.environ.get("SES_DISPATCH_BATCH_SIZE", "20")), 1), 100)
     interval = min(max(int(os.environ.get("SES_DISPATCH_INTERVAL_SECONDS", "30")), 5), 3600)
     while True:
         if intake is not None:
             logger.info("SES events pass counts=%s", await drain_events(intake, sqs, queue_url))
-        if live:
-            logger.info("SES dispatch pass counts=%s", await run_once(provider, schools, batch=batch))
+        budget = await dispatch_budget(
+            settings, ses_client=ses_admin, sts_client=sts, allow_sandbox=allow_sandbox,
+        ) if live else 0
+        if budget:
+            logger.info("SES dispatch pass counts=%s", await run_once(provider, schools, batch=batch, budget=budget))
         if once:
             return
         await asyncio.sleep(interval)

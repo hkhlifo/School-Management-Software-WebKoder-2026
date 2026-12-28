@@ -50,6 +50,26 @@ class RuntimeRoleSecurityReport:
         return len(self.violations) == 0
 
 
+def transaction_pooler_connect_args(url: Any) -> dict[str, Any]:
+    """asyncpg options for a transaction-mode pooler such as Supabase port 6543 or PgBouncer.
+
+    These poolers move each transaction to any server connection, so cached or named
+    prepared statements break. DATABASE_TRANSACTION_POOLER is auto (Supabase 6543), 1 or 0.
+    """
+    mode = (os.getenv("DATABASE_TRANSACTION_POOLER") or "auto").strip().lower()
+    parsed = make_url(url) if isinstance(url, str) else url
+    detected = parsed.port == 6543 and (parsed.host or "").endswith(".pooler.supabase.com")
+    if mode == "0" or (mode != "1" and not detected):
+        return {}
+    from uuid import uuid4
+
+    return {
+        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+        "prepared_statement_name_func": lambda: f"__asyncpg_{uuid4()}__",
+    }
+
+
 def resolve_runtime_database_url() -> str:
     """Resolve the application runtime DATABASE_URL. Never falls back to MIGRATION_DATABASE_URL."""
     raw = (os.getenv("DATABASE_URL") or "").strip()

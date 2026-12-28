@@ -8,7 +8,8 @@ Per-school tenants and identities are created by the application, not here.
 
 Run with a provisioning identity (never the app user):
     python -m app.cli.provision_ses_infrastructure --profile <p> --region us-east-1 \
-        --account <12 digits> [--webhook-url https://api.example.com] [--write-env .env]
+        --account <12 digits> [--webhook-url https://api.example.com] [--write-env .env] \
+        [--alarms [--alarm-email ops@example.com]]
 
 Access keys are written only to --write-env and are never printed.
 """
@@ -173,6 +174,31 @@ def ensure_app_user(iam, policies: dict[str, dict], env_path: Path | None) -> di
     return {"AWS_ACCESS_KEY_ID": key["AccessKeyId"], "AWS_SECRET_ACCESS_KEY": key["SecretAccessKey"]}
 
 
+ALARM_TOPIC = f"{PREFIX}-ses-alarms"
+# AWS reviews an account at a 5% bounce or 0.1% complaint rate; alarm before it pauses sending.
+ALARMS = (
+    (f"{PREFIX}-ses-bounce-rate", "AWS/SES", "Reputation.BounceRate", [], 0.05, 3600),
+    (f"{PREFIX}-ses-complaint-rate", "AWS/SES", "Reputation.ComplaintRate", [], 0.001, 3600),
+    (f"{PREFIX}-ses-events-dlq", "AWS/SQS", "ApproximateNumberOfMessagesVisible",
+     [{"Name": "QueueName", "Value": DLQ}], 1, 300),
+)
+
+
+def ensure_alarms(cloudwatch, sns, email: str | None) -> str:
+    """Reputation and dead-letter alarms that notify an alarm topic; email needs confirming."""
+    topic_arn = sns.create_topic(Name=ALARM_TOPIC)["TopicArn"]
+    if email:
+        sns.subscribe(TopicArn=topic_arn, Protocol="email", Endpoint=email)
+    for name, namespace, metric, dimensions, threshold, period in ALARMS:
+        cloudwatch.put_metric_alarm(
+            AlarmName=name, Namespace=namespace, MetricName=metric, Dimensions=dimensions,
+            Statistic="Maximum", Period=period, EvaluationPeriods=1, Threshold=threshold,
+            ComparisonOperator="GreaterThanOrEqualToThreshold", TreatMissingData="notBreaching",
+            AlarmActions=[topic_arn], OKActions=[topic_arn],
+        )
+    return topic_arn
+
+
 def write_env(path: Path, values: dict[str, str]) -> None:
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     keep = [line for line in lines if line.split("=", 1)[0].strip() not in values]
@@ -188,6 +214,8 @@ def main() -> None:
     parser.add_argument("--account", required=True)
     parser.add_argument("--webhook-url")
     parser.add_argument("--write-env", type=Path)
+    parser.add_argument("--alarms", action="store_true", help="Create reputation and dead-letter alarms")
+    parser.add_argument("--alarm-email", help="Subscribe this address to the alarm topic")
     args = parser.parse_args()
 
     session = boto3.session.Session(profile_name=args.profile, region_name=args.region)
@@ -202,6 +230,9 @@ def main() -> None:
     webhook = ensure_webhook(sns, topic_arn, args.webhook_url) if args.webhook_url else None
     keys = ensure_app_user(session.client("iam"), app_policies(args.region, args.account, topic_arn, queue_arn),
                            args.write_env)
+    if args.alarms:
+        ensure_alarms(session.client("cloudwatch"), sns, args.alarm_email)
+        print(f"Alarms ensured: {', '.join(name for name, *_ in ALARMS)}")
 
     settings = {
         "SES_ENABLED": "1",

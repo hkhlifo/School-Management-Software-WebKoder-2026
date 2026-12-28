@@ -290,6 +290,9 @@ class NotificationOutboxProcessor:
                 await self.reconcile(submission.attempt_id, SubmissionStatus.ACCEPTED)
             if result.status == SubmissionStatus.ACCEPTED and result.simulated_event:
                 await self.reconcile(submission.attempt_id, result.simulated_event)
+            if result.halt_pass:
+                # The failed message is rescheduled as a retry; the rest stay queued untouched.
+                break
         return claimed
 
     async def claim(self) -> Claim | None:

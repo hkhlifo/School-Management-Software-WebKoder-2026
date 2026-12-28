@@ -41,12 +41,16 @@ _RATE_LIMITED_CODES = {
 }
 _PERMANENT_CODES = {
     "MessageRejected",
-    "MailFromDomainNotVerifiedException",
+    "BadRequestException",
+}
+# The account, credentials or sender setup is interrupted, not this message. SES returned a
+# definite rejection, so a later retry cannot duplicate a send. The school's pass stops.
+_ACCOUNT_CODES = {
     "AccountSuspendedException",
     "SendingPausedException",
-    "NotFoundException",
-    "BadRequestException",
     "AccessDeniedException",
+    "NotFoundException",
+    "MailFromDomainNotVerifiedException",
 }
 # Failures raised before any request bytes reach SES.
 _NOT_SENT_ERRORS = (EndpointConnectionError, ConnectTimeoutError)
@@ -152,6 +156,8 @@ def classify_send_error(exc: Exception) -> SubmissionStatus:
         http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         if code in _RATE_LIMITED_CODES:
             return SubmissionStatus.RATE_LIMITED
+        if code in _ACCOUNT_CODES:
+            return SubmissionStatus.TEMPORARY_FAILURE
         if code in _PERMANENT_CODES:
             return SubmissionStatus.PERMANENT_FAILURE
         if isinstance(http_status, int) and 400 <= http_status < 500:
@@ -214,7 +220,11 @@ class SesEmailDeliveryProvider:
             try:
                 response = await asyncio.to_thread(self._client.send_email, **request)
             except Exception as exc:  # noqa: BLE001 - every failure is classified, none re-sent
-                return SubmissionResult(classify_send_error(exc))
+                status = classify_send_error(exc)
+                halt = status == SubmissionStatus.RATE_LIMITED or (
+                    isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in _ACCOUNT_CODES
+                )
+                return SubmissionResult(status, halt_pass=halt)
         message_id = response.get("MessageId") if isinstance(response, dict) else None
         if not isinstance(message_id, str) or not message_id:
             return SubmissionResult(SubmissionStatus.UNKNOWN)

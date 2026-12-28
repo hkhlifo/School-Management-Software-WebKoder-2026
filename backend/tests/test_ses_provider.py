@@ -186,12 +186,12 @@ async def test_missing_message_id_is_unknown():
         ("TooManyRequestsException", 429, SubmissionStatus.RATE_LIMITED),
         ("LimitExceededException", 400, SubmissionStatus.RATE_LIMITED),
         ("MessageRejected", 400, SubmissionStatus.PERMANENT_FAILURE),
-        ("MailFromDomainNotVerifiedException", 400, SubmissionStatus.PERMANENT_FAILURE),
-        ("AccountSuspendedException", 400, SubmissionStatus.PERMANENT_FAILURE),
-        ("SendingPausedException", 400, SubmissionStatus.PERMANENT_FAILURE),
-        ("NotFoundException", 404, SubmissionStatus.PERMANENT_FAILURE),
+        ("MailFromDomainNotVerifiedException", 400, SubmissionStatus.TEMPORARY_FAILURE),
+        ("AccountSuspendedException", 400, SubmissionStatus.TEMPORARY_FAILURE),
+        ("SendingPausedException", 400, SubmissionStatus.TEMPORARY_FAILURE),
+        ("NotFoundException", 404, SubmissionStatus.TEMPORARY_FAILURE),
         ("BadRequestException", 400, SubmissionStatus.PERMANENT_FAILURE),
-        ("AccessDeniedException", 403, SubmissionStatus.PERMANENT_FAILURE),
+        ("AccessDeniedException", 403, SubmissionStatus.TEMPORARY_FAILURE),
         ("ExpiredTokenException", 400, SubmissionStatus.TEMPORARY_FAILURE),
         ("InternalFailure", 500, SubmissionStatus.UNKNOWN),
         ("ServiceUnavailable", 503, SubmissionStatus.UNKNOWN),
@@ -204,6 +204,12 @@ async def test_client_error_mapping(code, http_status, expected):
         result = await provider.submit(_message())
     assert result.status == expected
     assert result.message_id is None
+    # Throttling and account-level interruptions stop the pass; message-level failures do not.
+    assert result.halt_pass is (
+        expected == SubmissionStatus.RATE_LIMITED
+        or code in {"MailFromDomainNotVerifiedException", "AccountSuspendedException",
+                    "SendingPausedException", "NotFoundException", "AccessDeniedException"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -370,3 +376,38 @@ async def test_readiness_failure_is_sanitized():
         await check_readiness(SETTINGS, ses_client=ses, sts_client=sts)
     assert str(info.value) == "SES readiness check failed"
     assert info.value.__cause__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("production", "sending", "allow_sandbox", "sent", "expected"),
+    [
+        (True, True, False, 3.0, 197),
+        (False, True, False, 0.0, 0),
+        (False, True, True, 0.0, 200),
+        (True, False, True, 0.0, 0),
+        (True, True, False, 200.0, 0),
+    ],
+)
+async def test_dispatch_budget_needs_production_access_sending_and_quota(production, sending, allow_sandbox, sent, expected):
+    from app.workers.ses_dispatch import dispatch_budget
+
+    ses, ses_stub, sts, sts_stub = _readiness_clients()
+    sts_stub.add_response("get_caller_identity", {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/app", "UserId": "AIDATEST"})
+    ses_stub.add_response("get_account", {
+        "ProductionAccessEnabled": production, "SendingEnabled": sending,
+        "SendQuota": {"Max24HourSend": 200.0, "MaxSendRate": 1.0, "SentLast24Hours": sent},
+    })
+    with ses_stub, sts_stub:
+        budget = await dispatch_budget(SETTINGS, ses_client=ses, sts_client=sts, allow_sandbox=allow_sandbox)
+    assert budget == expected
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_when_readiness_is_unknown():
+    from app.workers.ses_dispatch import dispatch_budget
+
+    ses, ses_stub, sts, sts_stub = _readiness_clients()
+    sts_stub.add_client_error("get_caller_identity", service_error_code="AccessDenied", http_status_code=403)
+    with ses_stub, sts_stub:
+        assert await dispatch_budget(SETTINGS, ses_client=ses, sts_client=sts, allow_sandbox=True) == 0

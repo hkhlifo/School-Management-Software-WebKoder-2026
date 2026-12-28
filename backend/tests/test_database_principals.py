@@ -54,6 +54,11 @@ async def test_authenticated_database_principals_limit_visible_rows(rem_pg_env, 
                 if purpose in {"school", "platform"}:
                     quoted = quote_identifier(roles[label])
                     await session.execute(text(f"GRANT SELECT, UPDATE ON public.users TO {quoted}"))
+                if purpose == "school":
+                    await session.execute(text(
+                        "GRANT EXECUTE ON FUNCTION public.ses_identity_claim_conflicts(text) "
+                        f"TO {quote_identifier(roles[label])}"
+                    ))
             assert await enable_registered_principals(session) > 0
 
         def url_for(label):
@@ -106,6 +111,10 @@ async def test_authenticated_database_principals_limit_visible_rows(rem_pg_env, 
                 assert not await session.scalar(text(
                     "SELECT has_table_privilege(current_user, 'erp_identity.principals', 'UPDATE')"
                 ))
+                # Sender registration's cross-school domain check needs the routed school context.
+                assert await session.scalar(text(
+                    "SELECT ses_identity_claim_conflicts('school-02e.example')"
+                )) is False
 
         async with principal_session("platform") as session:
             assert await session.scalar(text("SELECT count(DISTINCT school_id) FROM public.users")) >= 2

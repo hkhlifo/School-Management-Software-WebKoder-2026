@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 from starlette.exceptions import HTTPException
 
-from app.db.runtime_security import inspect_runtime_db_role
+from app.db.runtime_security import inspect_runtime_db_role, transaction_pooler_connect_args
 
 
 def principal_routing_enabled() -> bool:
@@ -49,7 +49,8 @@ async def principal_session(purpose: str, school_id: str | None = None, tenant_i
     gate = _school_connections if purpose in {"school", "worker"} else _service_connections
     async with gate:
         engine = create_async_engine(
-            url, poolclass=NullPool, hide_parameters=True, connect_args={"timeout": 10},
+            url, poolclass=NullPool, hide_parameters=True,
+            connect_args={"timeout": 10, **transaction_pooler_connect_args(url)},
         )
         sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
         try:
@@ -66,6 +67,13 @@ async def principal_session(purpose: str, school_id: str | None = None, tenant_i
                     raise HTTPException(503, "Database principal failed scope validation")
                 if school_id:
                     session.info.update(tenant_uuid=tenant_id, tenant_school_id=school_id)
+                    # School-context definer functions, such as ses_identity_claim_conflicts, read these.
+                    # The login's identity policies still bound access, so this cannot widen it.
+                    await session.execute(text(
+                        "SELECT set_config('app.current_school_id', :school, true), "
+                        "set_config('app.current_tenant_id', :tenant, true), "
+                        "set_config('app.bypass_rls', 'false', true)"
+                    ), {"school": school_id, "tenant": str(tenant_id)})
                 yield session
         finally:
             await engine.dispose()

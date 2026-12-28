@@ -25,6 +25,8 @@ tsconfig.tsbuildinfo
 *.pfx
 *service-account*.json
 *service_account*.json
+.aws/
+.claude/settings.local.json
 *.sqlite
 *.sqlite3
 *.db
