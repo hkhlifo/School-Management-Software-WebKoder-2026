@@ -92,6 +92,13 @@ This document tracks checks still pending for the final QA pass. Use the [pre-SE
 - [ ] **Workflow and delivery evidence.** Reconcile pending, processing, held and failed counts with the worker records. Include tied timestamps, more than 20 records, and combined filters to confirm ordering and list limits. Check that processed in-app workflows, completed fee scans and push simulations are displayed as workflow records. Verify that simulated, real and legacy delivery attempts retain their provenance and that no recipient, message, token or provider payload crosses the API boundary.
 - [ ] **Representative query volume.** Check response time and query plans using staging-like school history. Verify that browsing and refreshing the dashboard causes no queue transitions or outbound calls.
 
+## 12. Amazon SES 03A adapter
+
+- [ ] **Simulator send after approval.** In the approved account and region, with 02E closed and a scoped send role, submit one message to the SES mailbox simulator. Confirm the adapter records the real message ID, TLS works, and real AWS error bodies map to the same statuses as the stubs. Follow the [03A report](notifications/component-03a-ses-adapter-report.md).
+- [ ] **Readiness against the real account.** Run the read-only readiness check. Confirm the account matches, and record sandbox or production access, sending enablement and quota.
+- [ ] **03B sender onboarding after approval.** With 02E closed, register one pilot school domain in the approved account. Publish the returned DKIM and ownership TXT records, sync with an approved DNS resolver and confirm VERIFIED. Check that a second school cannot claim the domain or a subdomain, that revocation stops the sender, and that no cloud resource is deleted. Follow the [03B report](notifications/component-03b-ses-sender-management-report.md).
+- [ ] **03C staged dispatch.** With worker wiring and staged grants approved, send one invitation through the outbox for the pilot school to the SES mailbox simulator. Confirm REAL provenance, the stored message ID, no token in logs or rows, and that revoking the sender mid-batch stops further submissions. Follow the [03C report](notifications/component-03c-ses-outbox-dispatch-report.md).
+
 ## Final test record
 
 | Module | Revision and environment | Status | Evidence or blocker |

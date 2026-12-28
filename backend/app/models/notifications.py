@@ -77,6 +77,14 @@ def generate_ssi_id() -> str:
     return generate_id("ssi")
 
 
+def generate_sesb_id() -> str:
+    return generate_id("sesb")
+
+
+def generate_sesi_id() -> str:
+    return generate_id("sesi")
+
+
 def generate_ntpl_id() -> str:
     return generate_id("ntpl")
 
@@ -153,6 +161,12 @@ class SchoolSenderIdentity(Base, SchoolTenantAliasMixin):
             postgresql_where=text("is_default IS TRUE AND is_active IS TRUE"),
         ),
         Index("idx_ssi_school_channel_status", "school_id", "channel", "verification_status"),
+        ForeignKeyConstraint(
+            ["school_id", "ses_identity_id"],
+            ["school_ses_identities.school_id", "school_ses_identities.id"],
+            name="fk_ssi_school_ses_identity",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
         CheckConstraint("channel IN ('EMAIL', 'SMS')", name="channel_valid"),
         CheckConstraint(
@@ -183,6 +197,7 @@ class SchoolSenderIdentity(Base, SchoolTenantAliasMixin):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     provider_identity_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    ses_identity_id: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     created_by_user_id: Mapped[Optional[str]] = mapped_column(
         String(50),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -194,6 +209,119 @@ class SchoolSenderIdentity(Base, SchoolTenantAliasMixin):
             f"<SchoolSenderIdentity id={self.id!r} school_id={self.school_id!r} "
             f"channel={self.channel!r} status={self.verification_status!r}>"
         )
+
+
+class SchoolSesBinding(Base, SchoolTenantAliasMixin):
+    """One SES tenant per school in one approved AWS account and region (03B)."""
+
+    __tablename__ = "school_ses_bindings"
+    __table_args__ = (
+        UniqueConstraint("school_id", "id", name="uq_school_ses_bindings_school_id_id"),
+        UniqueConstraint(
+            "aws_account_id", "region", "tenant_name", name="uq_school_ses_bindings_account_region_tenant"
+        ),
+        Index(
+            "uq_school_ses_bindings_active_school",
+            "school_id",
+            unique=True,
+            postgresql_where=text("is_active IS TRUE"),
+        ),
+        CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
+        CheckConstraint("aws_account_id ~ '^[0-9]{12}$'", name="aws_account_id_valid"),
+    )
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True, default=generate_sesb_id, index=True)
+    school_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("schools.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    aws_account_id: Mapped[str] = mapped_column(String(12), nullable=False)
+    region: Mapped[str] = mapped_column(String(32), nullable=False)
+    tenant_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    configuration_set_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_arn: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    sending_status: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    readiness_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SchoolSesIdentity(Base, SchoolTenantAliasMixin):
+    """A domain sending identity claimed exclusively by one school (03B)."""
+
+    __tablename__ = "school_ses_identities"
+    __table_args__ = (
+        UniqueConstraint("school_id", "id", name="uq_school_ses_identities_school_id_id"),
+        ForeignKeyConstraint(
+            ["school_id", "binding_id"],
+            ["school_ses_bindings.school_id", "school_ses_bindings.id"],
+            name="fk_school_ses_identities_school_binding",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_school_ses_identities_active_identity",
+            "identity_name",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+        CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
+        CheckConstraint("identity_name = lower(identity_name)", name="identity_name_lowercase"),
+    )
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True, default=generate_sesi_id, index=True)
+    school_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("schools.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    binding_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    identity_name: Mapped[str] = mapped_column(String(253), nullable=False)
+    identity_arn: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    ses_verification_status: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    dkim_status: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    dkim_tokens: Mapped[List[str]] = mapped_column(JSONB, default=list, nullable=False)
+    ownership_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    ownership_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    associated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    readiness_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revocation_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+
+class SesEventReceipt(Base, SchoolTenantAliasMixin):
+    """One authenticated SNS delivery of an SES event, deduplicated per topic (03D).
+
+    Holds no message content, addresses or tokens: only what links the event to an attempt.
+    """
+
+    __tablename__ = "ses_event_receipts"
+    __table_args__ = (
+        UniqueConstraint("topic_arn", "sns_message_id", name="uq_ses_event_receipts_topic_message"),
+        ForeignKeyConstraint(
+            ["school_id", "notification_delivery_id"],
+            ["notification_deliveries.school_id", "notification_deliveries.id"],
+            name="fk_ses_event_receipts_school_delivery",
+            ondelete="RESTRICT",
+        ),
+        Index("idx_ses_event_receipts_school_delivery", "school_id", "notification_delivery_id"),
+        Index("idx_ses_event_receipts_school_received", "school_id", "received_at"),
+        CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
+    )
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True, default=lambda: generate_id("sesr"))
+    school_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("schools.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    notification_delivery_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    topic_arn: Mapped[str] = mapped_column(String(300), nullable=False)
+    sns_message_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    ses_message_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_detail: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    event_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    result: Mapped[str] = mapped_column(String(24), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class NotificationTemplate(Base, SchoolTenantAliasMixin):
@@ -530,6 +658,7 @@ class NotificationDelivery(Base, SchoolTenantAliasMixin):
             name="fk_notification_deliveries_school_sender",
             ondelete="RESTRICT",
         ),
+        UniqueConstraint("school_id", "id", name="uq_notification_deliveries_school_id_id"),
         UniqueConstraint("school_id", "idempotency_key", name="uq_notification_deliveries_school_idempotency"),
         UniqueConstraint(
             "school_id",

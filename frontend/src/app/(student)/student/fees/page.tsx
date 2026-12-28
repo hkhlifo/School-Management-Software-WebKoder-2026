@@ -265,7 +265,7 @@ export default function StudentFeesPage() {
             ₹{summary.total_annual_fee.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
           </div>
           <p className="mt-2 text-xs text-slate-400">
-            {summary.installments_total_count} scheduled installments
+            {summary.installments_total_count} scheduled {summary.installments_total_count === 1 ? "installment" : "installments"}
           </p>
         </div>
 
@@ -366,6 +366,13 @@ export default function StudentFeesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
+                {data.installments.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-16 text-center font-semibold text-slate-400">
+                      No fees have been recorded for you yet.
+                    </td>
+                  </tr>
+                )}
                 {data.installments.map((inst, idx) => {
                   return (
                     <tr key={idx} className="hover:bg-slate-50/50 transition-colors">

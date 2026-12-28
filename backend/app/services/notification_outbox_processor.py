@@ -4,12 +4,15 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from html import escape
+import os
 from random import uniform
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core import config
 from app.core.tenant_context import current_tenant_ctx, resolve_active_school_id
 from app.db.runtime_security import inspect_runtime_db_role
 from app.db.principal_sessions import principal_routing_enabled, principal_session
@@ -27,7 +30,13 @@ from app.models.notifications import (
     NotificationOutbox,
     OutboxStatus as Outbox,
     SchoolNotificationSetting,
+    SchoolSenderIdentity,
+    SchoolSesBinding,
+    SchoolSesIdentity,
+    SenderVerificationStatus,
+    SesEventReceipt,
 )
+from app.models.school import School
 from app.models.student_lifecycle import GuardianPermission, GuardianRelationship
 from app.services.bulk_email_verification_service import (
     DeliveryOutcomeReconciler,
@@ -49,11 +58,45 @@ from app.services.email_verification_service import (
     EmailVerificationService,
 )
 from app.services.notification_eligibility_engine import NotificationEligibilityEngine
+from app.services.ses_provider import SesEmailDeliveryProvider
+from app.services.ses_sender_service import READY_TENANT_STATUSES
 
 INVITATION = "EMAIL_VERIFICATION_INVITATION"
 REMINDER = "EMAIL_VERIFICATION_REMINDER"
 LEASE = timedelta(seconds=60)
 SEND_TIMEOUT = 20
+REAL = "REAL"
+SIMULATED = "SIMULATED"
+# An uncertain real submission is treated as never accepted only after this long without
+# any SES evidence, and only once newer SES events prove the event pipeline was working.
+UNCERTAIN_WINDOW = timedelta(hours=6)
+
+
+def live_ses_sending(provider) -> bool:
+    """Real SES sending is enabled explicitly and only for the SES adapter."""
+    return isinstance(provider, SesEmailDeliveryProvider) and os.environ.get("SES_LIVE_SENDING") == "1"
+
+
+def verification_message(school_name: str, link: str) -> tuple[str, str, str]:
+    """Subject, plain text and HTML for an email ownership verification message."""
+    name = " ".join((school_name or "Your school").split())[:150]
+    subject = f"Verify your email address for {name}"
+    body_text = (
+        f"{name} asks you to confirm this email address so the school can send you notifications.\n\n"
+        f"Confirm your email address:\n{link}\n\n"
+        "The link expires soon and can be used once. If you did not expect this message, you can ignore it."
+    )
+    safe_name, safe_link = escape(name), escape(link, quote=True)
+    body_html = (
+        "<!DOCTYPE html><html><body style=\"font-family:Arial,sans-serif;color:#1f2937;line-height:1.5\">"
+        f"<p>{safe_name} asks you to confirm this email address so the school can send you notifications.</p>"
+        f"<p><a href=\"{safe_link}\" style=\"display:inline-block;padding:10px 18px;background:#1d4ed8;"
+        f"color:#ffffff;text-decoration:none;border-radius:4px\">Confirm email address</a></p>"
+        f"<p style=\"font-size:13px;color:#4b5563\">Or open this link: {safe_link}</p>"
+        "<p style=\"font-size:13px;color:#4b5563\">The link expires soon and can be used once. "
+        "If you did not expect this message, you can ignore it.</p></body></html>"
+    )
+    return subject, body_text, body_html
 
 
 @dataclass(frozen=True)
@@ -69,6 +112,90 @@ class CaptureVerificationLink:
     async def send_verification_link(self, *, verification_link: str, **_):
         self.link = verification_link
         return EmailVerificationDispatchResult(False, "PREPARED", "outbox")
+
+
+async def load_targets(session, school_id: str, event):
+    """The invitation and optional reminder an outbox event targets, locked, or (None, None)."""
+    empty = (None, None)
+    if not isinstance(event.payload_json, dict):
+        return empty
+    version = event.payload_json.get("schema_version")
+    if type(version) is not int or version != 1:
+        return empty
+    invitation_id = event.payload_json.get("invitation_id")
+    if not isinstance(invitation_id, str):
+        return empty
+    if event.event_type == INVITATION:
+        if event.aggregate_type != "email_verification_invitation" or event.aggregate_id != invitation_id:
+            return empty
+    elif event.event_type == REMINDER:
+        reminder_number = event.payload_json.get("reminder_number")
+        if (
+            event.aggregate_type != "email_verification_reminder"
+            or event.aggregate_id != event.payload_json.get("reminder_id")
+            or type(reminder_number) is not int
+            or reminder_number not in (1, 2)
+        ):
+            return empty
+    else:
+        return empty
+    invitation = await session.scalar(
+        select(EmailVerificationInvitation)
+        .where(
+            EmailVerificationInvitation.school_id == school_id,
+            EmailVerificationInvitation.id == invitation_id,
+        )
+        .with_for_update()
+    )
+    if invitation is None or invitation.guardian_profile_id != event.payload_json.get("guardian_profile_id"):
+        return empty
+    if event.event_type == INVITATION:
+        return (invitation, None) if invitation.outbox_id == event.id else empty
+    reminder = await session.scalar(
+        select(EmailVerificationReminder)
+        .where(
+            EmailVerificationReminder.school_id == school_id,
+            EmailVerificationReminder.id == event.aggregate_id,
+            EmailVerificationReminder.outbox_id == event.id,
+            EmailVerificationReminder.invitation_id == invitation.id,
+            EmailVerificationReminder.normalized_email == invitation.normalized_email,
+            EmailVerificationReminder.reminder_number == reminder_number,
+        )
+        .with_for_update()
+    )
+    return (invitation, reminder) if reminder is not None else empty
+
+
+async def apply_suppression(session, school_id, provider_name, notification, attempt,
+                            invitation, reminder, evidence, now) -> None:
+    """Permanent bounce or complaint: suppress the address for this school and stop its reminders."""
+    notification.status = attempt.status = Delivery.SUPPRESSED
+    attempt.suppressed_at = attempt.suppressed_at or now
+    attempt.error_code = evidence
+    await DeliveryOutcomeReconciler.record_suppression(
+        session, school_id=school_id, normalized_email=invitation.normalized_email,
+        suppression_type=evidence, reason=evidence, provider_name=provider_name,
+        correlation_ref=attempt.id, now=now,
+    )
+    if reminder:
+        if reminder.status != ReminderStatus.CANCELLED:
+            reminder.cancelled_at = now
+        reminder.status = ReminderStatus.CANCELLED
+        reminder.cancel_reason = evidence
+    else:
+        invitation.delivery_outcome = Delivery.SUPPRESSED
+        invitation.failure_reason = evidence
+        if invitation.status != "VERIFIED":
+            invitation.status = "CANCELLED"
+    await session.execute(
+        update(EmailVerificationReminder)
+        .where(
+            EmailVerificationReminder.school_id == school_id,
+            EmailVerificationReminder.invitation_id == invitation.id,
+            EmailVerificationReminder.status == ReminderStatus.PENDING,
+        )
+        .values(status=ReminderStatus.CANCELLED, cancel_reason=evidence, cancelled_at=now)
+    )
 
 
 class NotificationOutboxProcessor:
@@ -91,12 +218,19 @@ class NotificationOutboxProcessor:
         self.worker_id = worker_id
         self.provider = provider
         self.simulation_database = simulation_database
+        # Only the SES adapter submits real mail; every other provider is a simulation.
+        self.provenance = REAL if isinstance(provider, SesEmailDeliveryProvider) else SIMULATED
+        self.live = live_ses_sending(provider)
 
     @asynccontextmanager
     async def _transaction(self):
         if resolve_active_school_id() != self.school_id:
             raise RuntimeError("School context mismatch")
-        require_configured_provider(self.provider, self.simulation_database)
+        if not self.live:
+            require_configured_provider(self.provider, self.simulation_database)
+        elif config.IS_PRODUCTION and not principal_routing_enabled():
+            # 02E: production sending requires per-school database principals.
+            raise RuntimeError("Live SES sending in production requires database principal routing")
         tenant_id = current_tenant_ctx.get()
         if principal_routing_enabled() and tenant_id is None:
             raise RuntimeError("Tenant identity is required for a scoped worker")
@@ -105,7 +239,8 @@ class NotificationOutboxProcessor:
             if principal_routing_enabled() else self.sessions.begin()
         )
         async with transaction as session:
-            await validate_provider_database(session, self.simulation_database)
+            if not self.live:
+                await validate_provider_database(session, self.simulation_database)
             if not (await inspect_runtime_db_role(await session.connection())).is_compliant:
                 raise RuntimeError("Restricted database role required")
             session.info["tenant_school_id"] = self.school_id
@@ -116,6 +251,8 @@ class NotificationOutboxProcessor:
         if not 1 <= limit <= 100:
             raise ValueError("Batch limit must be between 1 and 100")
         await self.recover(limit=limit)
+        if self.provenance == REAL:
+            await self.resolve_uncertain(limit=limit)
         claimed = 0
         for _ in range(limit):
             claim = await self.claim()
@@ -133,13 +270,19 @@ class NotificationOutboxProcessor:
             if submission is None:
                 continue
             async with self._transaction() as session:
-                if await self._owned(session, claim) is None:
-                    continue
-            try:
-                async with asyncio.timeout(SEND_TIMEOUT):
-                    result = await self.provider.submit(submission)
-            except Exception:
-                result = SubmissionResult(SubmissionStatus.UNKNOWN)
+                owned = await self._owned(session, claim) is not None
+                ready = owned and (self.provenance != REAL or await self._still_ready(session, submission))
+            if not owned:
+                continue
+            if not ready:
+                # Sender revoked or recipient suppressed after preparation: nothing was sent.
+                result = SubmissionResult(SubmissionStatus.TEMPORARY_FAILURE)
+            else:
+                try:
+                    async with asyncio.timeout(SEND_TIMEOUT):
+                        result = await self.provider.submit(submission)
+                except Exception:
+                    result = SubmissionResult(SubmissionStatus.UNKNOWN)
             if not isinstance(result, SubmissionResult) or not isinstance(result.status, SubmissionStatus):
                 result = SubmissionResult(SubmissionStatus.UNKNOWN)
             finalized = await self.finalize(claim, submission.attempt_id, result)
@@ -147,6 +290,9 @@ class NotificationOutboxProcessor:
                 await self.reconcile(submission.attempt_id, SubmissionStatus.ACCEPTED)
             if result.status == SubmissionStatus.ACCEPTED and result.simulated_event:
                 await self.reconcile(submission.attempt_id, result.simulated_event)
+            if result.halt_pass:
+                # The failed message is rescheduled as a retry; the rest stay queued untouched.
+                break
         return claimed
 
     async def claim(self) -> Claim | None:
@@ -201,54 +347,7 @@ class NotificationOutboxProcessor:
         event.last_error_message = None
 
     async def _targets(self, session, event):
-        empty = (None, None)
-        if not isinstance(event.payload_json, dict):
-            return empty
-        version = event.payload_json.get("schema_version")
-        if type(version) is not int or version != 1:
-            return empty
-        invitation_id = event.payload_json.get("invitation_id")
-        if not isinstance(invitation_id, str):
-            return empty
-        if event.event_type == INVITATION:
-            if event.aggregate_type != "email_verification_invitation" or event.aggregate_id != invitation_id:
-                return empty
-        elif event.event_type == REMINDER:
-            reminder_number = event.payload_json.get("reminder_number")
-            if (
-                event.aggregate_type != "email_verification_reminder"
-                or event.aggregate_id != event.payload_json.get("reminder_id")
-                or type(reminder_number) is not int
-                or reminder_number not in (1, 2)
-            ):
-                return empty
-        else:
-            return empty
-        invitation = await session.scalar(
-            select(EmailVerificationInvitation)
-            .where(
-                EmailVerificationInvitation.school_id == self.school_id,
-                EmailVerificationInvitation.id == invitation_id,
-            )
-            .with_for_update()
-        )
-        if invitation is None or invitation.guardian_profile_id != event.payload_json.get("guardian_profile_id"):
-            return empty
-        if event.event_type == INVITATION:
-            return (invitation, None) if invitation.outbox_id == event.id else empty
-        reminder = await session.scalar(
-            select(EmailVerificationReminder)
-            .where(
-                EmailVerificationReminder.school_id == self.school_id,
-                EmailVerificationReminder.id == event.aggregate_id,
-                EmailVerificationReminder.outbox_id == event.id,
-                EmailVerificationReminder.invitation_id == invitation.id,
-                EmailVerificationReminder.normalized_email == invitation.normalized_email,
-                EmailVerificationReminder.reminder_number == reminder_number,
-            )
-            .with_for_update()
-        )
-        return (invitation, reminder) if reminder is not None else empty
+        return await load_targets(session, self.school_id, event)
 
     async def _has_revoked_permission(self, session, guardian_id):
         return await session.scalar(
@@ -277,7 +376,7 @@ class NotificationOutboxProcessor:
             latest = await self._latest(session, event.id)
             if latest and latest[1].status == Delivery.PROCESSING:
                 return None
-            if latest and (latest[1].status != Delivery.FAILED or latest[1].provenance != "SIMULATED"):
+            if latest and (latest[1].status != Delivery.FAILED or latest[1].provenance != self.provenance):
                 self._release(event, Outbox.HELD, "PREVIOUS_SUBMISSION_UNCERTAIN")
                 return None
             invitation, reminder = await self._targets(session, event)
@@ -328,6 +427,13 @@ class NotificationOutboxProcessor:
                 else:
                     self._cancel(event, invitation, reminder, failure, now)
                 return None
+            provider_tenant = None
+            if self.provenance == REAL:
+                provider_tenant = await self._ses_tenant(session, sender)
+                if provider_tenant is None:
+                    self._release(event, Outbox.FAILED, "SENDER_NOT_READY")
+                    self._update_target(event, invitation, reminder, Delivery.FAILED, now)
+                    return None
             capture = CaptureVerificationLink()
             challenge = await EmailVerificationService(transport=capture).create_challenge(
                 session,
@@ -365,7 +471,7 @@ class NotificationOutboxProcessor:
                 attempt_number=number, retry_count=number - 1,
                 idempotency_key=f"outbox:{event.id}:EMAIL:{number}",
                 sender_identity_id=sender.id, provider_name=self.provider.name,
-                submission_started_at=now, provenance="SIMULATED", status=Delivery.PROCESSING,
+                submission_started_at=now, provenance=self.provenance, status=Delivery.PROCESSING,
             )
             session.add(attempt)
             target = reminder or invitation
@@ -375,16 +481,74 @@ class NotificationOutboxProcessor:
             if reminder is None:
                 invitation.delivery_correlation_ref = attempt.id
                 invitation.delivery_outcome = Delivery.PENDING
+            school_name = await session.scalar(select(School.name).where(School.id == self.school_id))
+            subject, body_text, body_html = verification_message(school_name, capture.link)
             return EmailSubmission(
                 school_id=self.school_id,
                 notification_id=notification.id,
                 attempt_id=attempt.id,
                 sender=sender.from_email,
+                sender_name=sender.display_name,
                 destination=invitation.normalized_email,
-                subject="Verify your email address",
-                body_text=f"Confirm your email address using this link:\n{capture.link}",
+                subject=subject,
+                body_text=body_text,
+                body_html=body_html,
                 reply_to=sender.reply_to_email,
+                provider_tenant=provider_tenant,
             )
+
+    async def _ses_tenant(self, session, sender) -> str | None:
+        """The SES tenant name when this sender is ready in the provider's account, else None."""
+        if sender.ses_identity_id is None:
+            return None
+        settings = self.provider.settings
+        return await session.scalar(
+            select(SchoolSesBinding.tenant_name)
+            .join(
+                SchoolSesIdentity,
+                (SchoolSesIdentity.binding_id == SchoolSesBinding.id)
+                & (SchoolSesIdentity.school_id == SchoolSesBinding.school_id),
+            )
+            .where(
+                SchoolSesIdentity.school_id == self.school_id,
+                SchoolSesIdentity.id == sender.ses_identity_id,
+                SchoolSesIdentity.revoked_at.is_(None),
+                SchoolSesIdentity.ownership_verified_at.is_not(None),
+                SchoolSesIdentity.associated_at.is_not(None),
+                SchoolSesBinding.is_active.is_(True),
+                SchoolSesBinding.sending_status.in_(READY_TENANT_STATUSES),
+                SchoolSesBinding.aws_account_id == settings.expected_account_id,
+                SchoolSesBinding.region == settings.region,
+                SchoolSesBinding.configuration_set_name == settings.configuration_set,
+            )
+        )
+
+    async def _still_ready(self, session, submission: EmailSubmission) -> bool:
+        """Recheck the attempt's sender and the recipient immediately before a real submission."""
+        sender = await session.scalar(
+            select(SchoolSenderIdentity)
+            .join(
+                NotificationDelivery,
+                (NotificationDelivery.sender_identity_id == SchoolSenderIdentity.id)
+                & (NotificationDelivery.school_id == SchoolSenderIdentity.school_id),
+            )
+            .where(
+                NotificationDelivery.school_id == self.school_id,
+                NotificationDelivery.id == submission.attempt_id,
+                SchoolSenderIdentity.is_active.is_(True),
+                SchoolSenderIdentity.verification_status == SenderVerificationStatus.VERIFIED.value,
+            )
+        )
+        if sender is None or await self._ses_tenant(session, sender) != submission.provider_tenant:
+            return False
+        suppressed = await session.scalar(
+            select(EmailSuppression.id).where(
+                EmailSuppression.school_id == self.school_id,
+                EmailSuppression.normalized_email == submission.destination,
+                EmailSuppression.is_active.is_(True),
+            )
+        )
+        return suppressed is None
 
     async def _latest(self, session, event_id):
         return (
@@ -425,14 +589,16 @@ class NotificationOutboxProcessor:
                 return False
             notification, attempt = latest
             if (
-                attempt.id != attempt_id or attempt.provenance != "SIMULATED"
+                attempt.id != attempt_id or attempt.provenance != self.provenance
                 or attempt.provider_name != self.provider.name or attempt.status != Delivery.PROCESSING
             ):
                 return False
             invitation, reminder = await self._targets(session, event)
             now = await session.scalar(select(func.clock_timestamp()))
             if result.status == SubmissionStatus.ACCEPTED:
-                attempt.provider_message_id = f"simulated:{attempt.id}"
+                attempt.provider_message_id = (
+                    result.message_id if self.provenance == REAL else f"simulated:{attempt.id}"
+                )
                 attempt.provider_accepted_at = now
                 attempt.dispatched_at = now
                 attempt.status = Delivery.ACCEPTED_BY_PROVIDER
@@ -537,6 +703,72 @@ class NotificationOutboxProcessor:
                     self._release(event, Outbox.PENDING)
             return len(events)
 
+    async def resolve_uncertain(self, *, limit: int = 20) -> int:
+        """Release HELD real submissions that SES provably never accepted.
+
+        SES publishes a Send event for every accepted message in the configuration set. An
+        attempt with no receipt after UNCERTAIN_WINDOW, in a school whose later SES events
+        show the event pipeline was working, is recorded as not accepted and retried.
+        """
+        async with self._transaction() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            receipt = SesEventReceipt
+            attempt_has_receipt = (
+                select(receipt.id)
+                .where(receipt.school_id == self.school_id, receipt.notification_delivery_id == NotificationDelivery.id)
+                .exists()
+            )
+            pipeline_proven = (
+                select(receipt.id)
+                .where(
+                    receipt.school_id == self.school_id,
+                    receipt.received_at > NotificationDelivery.submission_started_at + UNCERTAIN_WINDOW,
+                )
+                .exists()
+            )
+            rows = (
+                await session.execute(
+                    select(NotificationOutbox, Notification, NotificationDelivery)
+                    .join(Notification, (Notification.outbox_id == NotificationOutbox.id)
+                          & (Notification.school_id == NotificationOutbox.school_id))
+                    .join(NotificationDelivery, (NotificationDelivery.notification_id == Notification.id)
+                          & (NotificationDelivery.school_id == Notification.school_id))
+                    .where(
+                        NotificationOutbox.school_id == self.school_id,
+                        NotificationOutbox.event_type.in_([INVITATION, REMINDER]),
+                        NotificationOutbox.status == Outbox.HELD,
+                        NotificationDelivery.channel == "EMAIL",
+                        NotificationDelivery.status == Delivery.UNKNOWN_OUTCOME,
+                        NotificationDelivery.provenance == REAL,
+                        NotificationDelivery.provider_name == self.provider.name,
+                        NotificationDelivery.provider_message_id.is_(None),
+                        NotificationDelivery.submission_started_at < now - UNCERTAIN_WINDOW,
+                        ~attempt_has_receipt,
+                        pipeline_proven,
+                    )
+                    .order_by(NotificationDelivery.submission_started_at, NotificationDelivery.id)
+                    .limit(limit)
+                    .with_for_update(of=NotificationOutbox, skip_locked=True)
+                )
+            ).all()
+            resolved = 0
+            for event, notification, attempt in rows:
+                latest = await self._latest(session, event.id)
+                if latest is None or latest[1].id != attempt.id:
+                    continue
+                invitation, reminder = await self._targets(session, event)
+                notification.status = attempt.status = Delivery.FAILED
+                attempt.failed_at = now
+                attempt.error_code = "NOT_ACCEPTED_NO_EVIDENCE"
+                if event.attempt_count < event.max_attempts:
+                    event.available_at = now
+                    self._release(event, Outbox.PENDING, "NOT_ACCEPTED_NO_EVIDENCE")
+                else:
+                    self._release(event, Outbox.FAILED, "ATTEMPTS_EXHAUSTED")
+                self._update_target(event, invitation, reminder, Delivery.FAILED, now)
+                resolved += 1
+            return resolved
+
     async def reconcile(self, attempt_id: str, evidence: DeliveryEvent | SubmissionStatus) -> bool:
         if not isinstance(evidence, DeliveryEvent) and evidence is not SubmissionStatus.ACCEPTED:
             raise ValueError("Invalid delivery evidence")
@@ -551,7 +783,7 @@ class NotificationOutboxProcessor:
                     NotificationOutbox.school_id == self.school_id,
                     NotificationDelivery.id == attempt_id,
                     NotificationDelivery.provider_name == self.provider.name,
-                    NotificationDelivery.provenance == "SIMULATED",
+                    NotificationDelivery.provenance == self.provenance,
                 )
                 .with_for_update(of=NotificationOutbox)
             )
@@ -575,7 +807,9 @@ class NotificationOutboxProcessor:
             if invitation is None:
                 return False
             attempt.provider_accepted_at = attempt.provider_accepted_at or now
-            attempt.provider_message_id = attempt.provider_message_id or f"simulated:{attempt.id}"
+            attempt.provider_message_id = attempt.provider_message_id or (
+                f"simulated:{attempt.id}" if self.provenance == SIMULATED else None
+            )
             event.processed_at = event.processed_at or now
             self._release(event, Outbox.PROCESSED)
             if evidence is SubmissionStatus.ACCEPTED:
@@ -587,31 +821,8 @@ class NotificationOutboxProcessor:
                 attempt.delivered_at = attempt.delivered_at or now
                 self._update_target(event, invitation, reminder, Delivery.DELIVERED, now)
             else:
-                notification.status = attempt.status = Delivery.SUPPRESSED
-                attempt.suppressed_at = now
-                attempt.error_code = evidence
-                await DeliveryOutcomeReconciler.record_suppression(
-                    session, school_id=self.school_id, normalized_email=invitation.normalized_email,
-                    suppression_type=evidence, reason=evidence, provider_name=self.provider.name,
-                    correlation_ref=attempt.id, now=now,
-                )
-                if reminder:
-                    if reminder.status != ReminderStatus.CANCELLED:
-                        reminder.cancelled_at = now
-                    reminder.status = ReminderStatus.CANCELLED
-                    reminder.cancel_reason = evidence
-                else:
-                    invitation.delivery_outcome = Delivery.SUPPRESSED
-                    invitation.failure_reason = evidence
-                    if invitation.status != "VERIFIED":
-                        invitation.status = "CANCELLED"
-                await session.execute(
-                    update(EmailVerificationReminder)
-                    .where(
-                        EmailVerificationReminder.school_id == self.school_id,
-                        EmailVerificationReminder.invitation_id == invitation.id,
-                        EmailVerificationReminder.status == ReminderStatus.PENDING,
-                    )
-                    .values(status=ReminderStatus.CANCELLED, cancel_reason=evidence, cancelled_at=now)
+                await apply_suppression(
+                    session, self.school_id, self.provider.name, notification, attempt,
+                    invitation, reminder, evidence, now,
                 )
             return True

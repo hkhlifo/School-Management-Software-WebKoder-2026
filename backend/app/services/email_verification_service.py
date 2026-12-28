@@ -20,17 +20,22 @@ from urllib.parse import quote, urlparse
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import config as app_config
 from app.core.tenant_context import current_tenant_ctx, resolve_active_school_id
 from app.models.email_verification import (
+    DeliveryOutcomeState,
+    EmailSuppression,
     EmailVerificationChallenge,
     EmailVerificationInvitation,
     EmailVerificationStatus,
     GuardianEmailVerification,
     InvitationStatus,
+    generate_evinv_id,
 )
+from app.models.notifications import NotificationOutbox, OutboxStatus, generate_nout_id
 from app.models.student_lifecycle import GuardianProfile
 from app.models.user import User
 from app.services.notification_recipient_resolver import (
@@ -127,9 +132,9 @@ class VerificationChallengeCreated:
 
     school_id: str
     verification_id: str
-    challenge_id: str
+    challenge_id: Optional[str]  # None when queued: the outbox mints the challenge at send time.
     status: str
-    expires_at: datetime
+    expires_at: Optional[datetime]
     delivery_dispatched: bool
     delivery_status: str
     delivery_provider: str
@@ -265,8 +270,13 @@ class EmailVerificationService:
         ttl_hours: Optional[int] = None,
         cooldown_seconds: Optional[int] = None,
         enforce_public_rate_limits: bool = True,
+        queue_delivery: bool = False,
     ) -> VerificationChallengeCreated:
-        """Issue a single-use expiring verification challenge and invoke configured transport."""
+        """Issue a single-use expiring verification challenge and invoke configured transport.
+
+        With queue_delivery, the request is handed to the notification outbox instead, which
+        mints the challenge and sends through the school's SES identity after commit.
+        """
         clean_school_id = _require_explicit_school_id(school_id)
         clean_gp_id = guardian_profile_id.strip() if guardian_profile_id else None
         clean_user_id = user_id.strip() if user_id else None
@@ -454,6 +464,12 @@ class EmailVerificationService:
                 verification.verified_by_challenge_id = None
                 await session.flush()
 
+        if queue_delivery:
+            return await self._queue_delivery(
+                session, clean_school_id, clean_gp_id, clean_user_id, norm_email, verification,
+                issued_by_user_id, now,
+            )
+
         # 5. Mint >=256-bit token, store SHA-256 digest only, revoke previous active challenges.
         raw_token = self.generate_raw_token()
         token_digest = self.hash_token(raw_token)
@@ -515,6 +531,96 @@ class EmailVerificationService:
             delivery_status=dispatch_result.status,
             delivery_provider=dispatch_result.provider,
         )
+
+    async def _queue_delivery(
+        self, session, school_id, gp_id, user_id, email, verification, actor_user_id, now,
+    ) -> VerificationChallengeCreated:
+        """Queue one invitation for the outbox; at most one is active per identity and email."""
+        from app.services.verification_reminder_service import VerificationReminderService
+
+        def result(delivery_status: str) -> VerificationChallengeCreated:
+            return VerificationChallengeCreated(
+                school_id=school_id, verification_id=verification.id, challenge_id=None,
+                status=verification.status, expires_at=None, delivery_dispatched=False,
+                delivery_status=delivery_status, delivery_provider="ses",
+            )
+
+        suppressed = await session.scalar(
+            select(EmailSuppression.id).where(
+                EmailSuppression.school_id == school_id,
+                EmailSuppression.normalized_email == email,
+                EmailSuppression.is_active.is_(True),
+            ).limit(1)
+        )
+        if suppressed:
+            return result("RECIPIENT_SUPPRESSED")
+
+        Invitation = EmailVerificationInvitation
+        identity = (
+            Invitation.guardian_profile_id == gp_id if gp_id
+            else and_(Invitation.user_id == user_id, Invitation.guardian_profile_id.is_(None))
+        )
+        active = (
+            await session.execute(
+                select(Invitation)
+                .where(
+                    Invitation.school_id == school_id, identity, Invitation.normalized_email == email,
+                    Invitation.status.in_([
+                        InvitationStatus.PENDING.value, InvitationStatus.PROCESSING.value, InvitationStatus.SENT.value,
+                    ]),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        if any(inv.status != InvitationStatus.SENT.value for inv in active):
+            return result("QUEUED")  # Already waiting or in flight: never send twice.
+        for inv in active:
+            # A fresh link replaces an accepted one; sending it revokes the old challenge.
+            inv.status = InvitationStatus.CANCELLED.value
+            inv.failure_reason = "SUPERSEDED_BY_REQUEST"
+            inv.updated_at = now
+            await VerificationReminderService.cancel_reminders_for_invitation(
+                session, school_id=school_id, invitation_id=inv.id, reason="SUPERSEDED_BY_REQUEST", now=now,
+            )
+        await session.flush()
+
+        invitation_id = generate_evinv_id()
+        won = (
+            await session.execute(
+                pg_insert(Invitation)
+                .values(
+                    id=invitation_id, school_id=school_id, guardian_profile_id=gp_id, user_id=user_id,
+                    normalized_email=email, source="REQUEST", status=InvitationStatus.PENDING.value,
+                    idempotency_key=f"req:{school_id}:{invitation_id}",
+                    delivery_outcome=DeliveryOutcomeState.PENDING.value, created_at=now, updated_at=now,
+                )
+                .on_conflict_do_nothing()
+                .returning(Invitation.id)
+            )
+        ).first()
+        if won is None:
+            return result("QUEUED")  # A concurrent request queued it first.
+        outbox_id = generate_nout_id()
+        await session.execute(
+            pg_insert(NotificationOutbox).values(
+                id=outbox_id, school_id=school_id, event_type="EMAIL_VERIFICATION_INVITATION",
+                aggregate_type="email_verification_invitation", aggregate_id=invitation_id,
+                idempotency_key=f"evinv-outbox:{invitation_id}",
+                payload_json={
+                    "invitation_id": invitation_id, "guardian_profile_id": gp_id,
+                    "source": "REQUEST", "schema_version": 1,
+                },
+                status=OutboxStatus.PENDING.value, attempt_count=0, max_attempts=5, available_at=now,
+                created_by_user_id=actor_user_id, created_at=now, updated_at=now,
+            )
+        )
+        await session.execute(
+            update(Invitation)
+            .where(Invitation.school_id == school_id, Invitation.id == invitation_id)
+            .values(outbox_id=outbox_id, updated_at=now)
+        )
+        await session.flush()
+        return result("QUEUED")
 
     async def preview_challenge(
         self,

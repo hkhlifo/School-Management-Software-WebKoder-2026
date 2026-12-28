@@ -525,3 +525,26 @@ async def test_connection_pool_leakage_commit_rollback_and_concurrency(rsec_env)
         _query_school(rsec_env["beta_uuid"], "sch-b"),
     )
     assert res_list == [["sch-a"], ["sch-b"], ["sch-a"], ["sch-b"]]
+
+
+@pytest.mark.parametrize(
+    ("url", "mode", "pooled"),
+    [
+        ("postgresql+asyncpg://r:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres", None, True),
+        ("postgresql+asyncpg://r:p@aws-0-ap-south-1.pooler.supabase.com:5432/postgres", None, False),
+        ("postgresql+asyncpg://r:p@db.internal:6432/app", "1", True),
+        ("postgresql+asyncpg://r:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres", "0", False),
+    ],
+)
+def test_transaction_pooler_disables_prepared_statement_caches(monkeypatch, url, mode, pooled):
+    from app.db.runtime_security import transaction_pooler_connect_args
+
+    if mode is None:
+        monkeypatch.delenv("DATABASE_TRANSACTION_POOLER", raising=False)
+    else:
+        monkeypatch.setenv("DATABASE_TRANSACTION_POOLER", mode)
+    args = transaction_pooler_connect_args(url)
+    assert bool(args) is pooled
+    if pooled:
+        assert args["statement_cache_size"] == 0 and args["prepared_statement_cache_size"] == 0
+        assert args["prepared_statement_name_func"]() != args["prepared_statement_name_func"]()

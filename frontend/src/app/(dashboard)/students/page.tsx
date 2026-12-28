@@ -34,6 +34,7 @@ import {
   Award,
   Upload,
 } from "lucide-react";
+import ParentLoginsPanel from "@/components/admin/ParentLoginsPanel";
 import StudentCertificateModal from "@/components/admin/StudentCertificateModal";
 import { sanitizeCsvCell } from "@/lib/csv";
 
@@ -160,6 +161,7 @@ export default function StudentsDirectoryPage() {
     class_id: "",
     guardian_name: "",
     guardian_phone: "",
+    guardian_email: "",
     guardian_relationship: "FATHER",
   });
 
@@ -293,7 +295,8 @@ export default function StudentsDirectoryPage() {
               {
                 full_name: admitForm.guardian_name.trim(),
                 relationship_type: admitForm.guardian_relationship,
-                contact_phone: admitForm.guardian_phone.trim() || "0000000000",
+                phone: admitForm.guardian_phone.trim() || undefined,
+                email: admitForm.guardian_email.trim() || undefined,
                 is_primary_contact: true,
                 can_pickup: true,
               },
@@ -327,6 +330,7 @@ export default function StudentsDirectoryPage() {
         class_id: "",
         guardian_name: "",
         guardian_phone: "",
+        guardian_email: "",
         guardian_relationship: "FATHER",
       });
       fetchStudents();
@@ -1261,6 +1265,8 @@ export default function StudentsDirectoryPage() {
                                     </div>
                                   </div>
                                 </div>
+
+                                <ParentLoginsPanel studentId={st.id} />
                               </div>
                             )}
                           </td>
@@ -1441,7 +1447,7 @@ export default function StudentsDirectoryPage() {
                   <Users className="w-4 h-4 text-indigo-600" />
                   Primary Guardian Details
                 </div>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <label className="font-semibold text-slate-700">Guardian Name</label>
                     <input
@@ -1459,6 +1465,16 @@ export default function StudentsDirectoryPage() {
                       placeholder="e.g. 9811223344"
                       value={admitForm.guardian_phone}
                       onChange={(e) => setAdmitForm({ ...admitForm, guardian_phone: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700">Email</label>
+                    <input
+                      type="email"
+                      placeholder="e.g. ramesh@example.com"
+                      value={admitForm.guardian_email}
+                      onChange={(e) => setAdmitForm({ ...admitForm, guardian_email: e.target.value })}
                       className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
                     />
                   </div>

@@ -89,7 +89,7 @@ export default function ParentFirstLoginPasswordModal({
         throw new Error(data?.detail || "Failed to update password.");
       }
 
-      setSuccess("Password updated successfully! Secure session initialized.");
+      setSuccess("Password updated. Please sign in again with your new password.");
       setTimeout(() => {
         onSuccess();
         if (onClose) onClose();
@@ -114,7 +114,7 @@ export default function ParentFirstLoginPasswordModal({
     >
       <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
         {/* Header */}
-        <div className="bg-linear-to-r from-amber-600 to-orange-600 px-6 py-6 text-white text-center relative">
+        <div className="bg-gradient-to-r from-amber-600 to-orange-600 px-6 py-6 text-white text-center relative">
           <div className="w-12 h-12 bg-white/20 backdrop-blur-md rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-inner">
             <ShieldAlert className="w-6 h-6 text-white" />
           </div>

@@ -56,6 +56,23 @@ class GuardianRelationshipResponse(BaseModel):
     contact_phone: Optional[str] = None
     contact_email: Optional[str] = None
     permissions: List[str] = Field(default_factory=list)
+    login_id: Optional[str] = None  # what the parent signs in with; None means no login
+    login_pending: bool = False  # still on the temporary password
+
+
+class ParentLoginCreateRequest(BaseModel):
+    login_id: str = Field(..., max_length=254, description="Email address or phone number")
+    guardian_relationship_id: Optional[str] = Field(None, description="Leave out to add a new parent")
+    full_name: Optional[str] = Field(None, max_length=150, description="Name of the new parent")
+    relationship_type: str = Field("GUARDIAN", max_length=32)
+
+
+class ParentLoginResponse(BaseModel):
+    guardian_relationship_id: str
+    name: str
+    login_id: str
+    temporary_password: Optional[str] = None  # shown once; None when an existing login was reused
+    school_code: Optional[str] = None
 
 
 class StudentPlacementHistoryResponse(BaseModel):

@@ -191,7 +191,7 @@ async def get_student_fee_ledger(
     overdue_amount = pending_balance if is_overdue else 0.0
 
     # Build Installments:
-    # If FeeStructureItems exist, use them. Otherwise, divide into 3 institutional terms.
+    # If FeeStructureItems exist, use them. Otherwise, show the recorded amount and its real due date.
     installments: List[Dict[str, Any]] = []
     structure_items: List[FeeStructureItem] = []
     if ledger.fee_structure_id:
@@ -228,44 +228,28 @@ async def get_student_fee_ledger(
                 "receipt_number": ledger.payments[0].receipt_number if ledger.payments else None,
                 "transaction_id": ledger.payments[0].transaction_ref if ledger.payments else None,
             })
-    else:
-        # 3 Standard Academic Terms
-        term_splits = [
-            ("Term 1: Admission & Tuition Fee", 0.40, date(2026, 6, 30)),
-            ("Term 2: Mid-Year Academic & Lab Fee", 0.30, date(2026, 10, 31)),
-            ("Term 3: Final Assessment & Activity Fee", 0.30, ledger.due_date),
-        ]
-        cum_paid = paid_amount
-        for idx, (t_name, ratio, d_date) in enumerate(term_splits):
-            inst_due = round(total_amount * ratio, 2)
-            if idx == len(term_splits) - 1:
-                # Adjust rounding on last installment
-                assigned_prev = sum(round(total_amount * r, 2) for _, r, _ in term_splits[:-1])
-                inst_due = round(total_amount - assigned_prev, 2)
+    elif total_amount > 0:
+        if pending_balance <= 0:
+            ledger_status = "PAID"
+        elif is_overdue:
+            ledger_status = "OVERDUE"
+        else:
+            ledger_status = "PARTIAL" if paid_amount > 0 else "PENDING"
 
-            inst_paid = min(cum_paid, inst_due)
-            cum_paid -= inst_paid
-            inst_bal = max(0.0, round(inst_due - inst_paid, 2))
-            term_overdue = date.today() > d_date and inst_bal > 0
-
-            inst_status = "PAID" if inst_bal <= 0 else ("PARTIAL" if inst_paid > 0 else "PENDING")
-            if term_overdue:
-                inst_status = "OVERDUE"
-
-            installments.append({
-                "installment_id": f"{ledger.id}:term-{idx + 1}",
-                "installment_name": t_name,
-                "fee_head_name": "Composite Academic Fee",
-                "due_date": d_date.isoformat(),
-                "amount_due": inst_due,
-                "amount_paid": inst_paid,
-                "balance_amount": inst_bal,
-                "status": inst_status,
-                "is_overdue": term_overdue,
-                "last_payment_date": ledger.last_payment_date.isoformat() if ledger.last_payment_date else None,
-                "receipt_number": ledger.payments[0].receipt_number if ledger.payments else None,
-                "transaction_id": ledger.payments[0].transaction_ref if ledger.payments else None,
-            })
+        installments.append({
+            "installment_id": f"{ledger.id}:full",
+            "installment_name": "School fees",
+            "fee_head_name": "Full amount",
+            "due_date": ledger.due_date.isoformat(),
+            "amount_due": total_amount,
+            "amount_paid": paid_amount,
+            "balance_amount": pending_balance,
+            "status": ledger_status,
+            "is_overdue": is_overdue,
+            "last_payment_date": ledger.last_payment_date.isoformat() if ledger.last_payment_date else None,
+            "receipt_number": ledger.payments[0].receipt_number if ledger.payments else None,
+            "transaction_id": ledger.payments[0].transaction_ref if ledger.payments else None,
+        })
 
     # Build Receipts
     receipts: List[Dict[str, Any]] = []

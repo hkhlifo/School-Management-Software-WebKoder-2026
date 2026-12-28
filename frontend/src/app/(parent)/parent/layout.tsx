@@ -48,7 +48,12 @@ export default function ParentLayout({ children }: { children: React.ReactNode }
         ? `/api/v1/parent/context?student_id=${encodeURIComponent(targetSid)}`
         : "/api/v1/parent/context";
 
-      const res = await fetch(url);
+      let res = await fetch(url);
+      if (res.status === 403 && targetSid) {
+        // The saved child can belong to another parent, or the school has removed access to that child.
+        localStorage.removeItem("educore_parent_active_ward_id");
+        res = await fetch("/api/v1/parent/context");
+      }
       if (res.ok) {
         const data = await res.json();
         const ctx: ParentContextData = data.data || data;

@@ -18,6 +18,7 @@ PURPOSES = SCOPED_PURPOSES | {"login", "platform_login", "platform", "token"}
 TOKEN_FUNCTIONS = (
     "public.get_email_verification_challenge_by_digest(text)",
     "public.consume_email_verification_challenge_by_digest(text)",
+    "public.ses_event_resolve_attempt(text, text)",
 )
 
 

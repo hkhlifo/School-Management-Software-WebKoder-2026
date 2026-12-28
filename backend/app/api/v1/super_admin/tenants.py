@@ -55,6 +55,23 @@ DEFAULT_SUBJECT_TEMPLATES = [
 ]
 
 
+# Historical schools columns that only older databases have. They are not in the School model
+# or the numbered migrations, and the tenant row holds the same data. Each one is written only
+# when it exists, so onboarding works on both schemas.
+SCHOOLS_LEGACY_COLUMNS = ("board", "city", "address", "phone", "email", "affiliation_no")
+
+
+async def _present_schools_legacy_columns(session: AsyncSession) -> list[str]:
+    present = set((await session.scalars(text(
+        """
+        SELECT column_name::text FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'schools'
+          AND column_name IN ('board', 'city', 'address', 'phone', 'email', 'affiliation_no')
+        """
+    ))).all())
+    return [column for column in SCHOOLS_LEGACY_COLUMNS if column in present]
+
+
 def _slugify(value: str) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
     return (cleaned or f"school-{uuid.uuid4().hex[:6]}")[:64]
@@ -189,31 +206,28 @@ async def onboard_tenant(
     state = (payload.state or "Karnataka").strip()
     district = (payload.city or "Bengaluru").strip()
 
+    legacy = await _present_schools_legacy_columns(session)
+    legacy_values = {
+        "board": board,
+        "city": payload.city,
+        "address": payload.address_line,
+        "phone": payload.contact_phone or payload.admin_phone,
+        "email": payload.contact_email or admin_email,
+        "affiliation_no": payload.affiliation_number,
+    }
+    # Column names come only from the fixed lists above; every value is a bound parameter.
+    columns = ["id", "name", "code", "state", "district", "is_active", "created_at", "updated_at", *legacy]
+    values = [":id", ":name", ":code", ":state", ":district", "true", ":now", ":now", *(f":{c}" for c in legacy)]
     await session.execute(
-        text(
-            """
-            INSERT INTO schools (
-                id, name, code, board, state, district, city, address,
-                phone, email, affiliation_no, is_active, created_at, updated_at
-            ) VALUES (
-                :id, :name, :code, :board, :state, :district, :city, :address,
-                :phone, :email, :affiliation_no, true, :now, :now
-            )
-            """
-        ),
+        text(f"INSERT INTO schools ({', '.join(columns)}) VALUES ({', '.join(values)})"),
         {
             "id": school_id,
             "name": payload.name.strip(),
             "code": school_code,
-            "board": board,
             "state": state,
             "district": district,
-            "city": payload.city,
-            "address": payload.address_line,
-            "phone": payload.contact_phone or payload.admin_phone,
-            "email": payload.contact_email or admin_email,
-            "affiliation_no": payload.affiliation_number,
             "now": now,
+            **{column: legacy_values[column] for column in legacy},
         },
     )
 
@@ -288,10 +302,10 @@ async def onboard_tenant(
             """
             INSERT INTO admission_number_formats (
                 id, school_id, prefix_template, include_academic_year,
-                sequence_width, reset_policy, is_active, created_at, updated_at
+                sequence_width, reset_policy, effective_from, is_active, created_at, updated_at
             ) VALUES (
                 :id, :sid, :prefix_template, true,
-                4, 'PER_ACADEMIC_YEAR', true, :now, :now
+                4, 'PER_ACADEMIC_YEAR', :today, true, :now, :now
             )
             ON CONFLICT (id) DO NOTHING
             """
@@ -300,6 +314,7 @@ async def onboard_tenant(
             "id": f"anf-{school_id}-default"[:64],
             "sid": school_id,
             "prefix_template": f"{tenant.admission_seq_prefix}/{{YEAR}}/",
+            "today": now.date(),
             "now": now,
         },
     )

@@ -95,6 +95,7 @@ export default function CommunicationDashboard() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Communications</h1>
         <div className="flex flex-wrap items-center gap-4 text-sm font-medium">
+          <Link href="/communications/email-senders" className="text-indigo-700 hover:underline">Email senders</Link>
           <Link href="/email-verification" className="text-indigo-700 hover:underline">Email verification</Link>
           <Link href="/fees" className="text-indigo-700 hover:underline">Fees</Link>
           <button type="button" onClick={() => setReload((value) => value + 1)}

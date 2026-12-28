@@ -108,7 +108,7 @@ export default function ParentSyllabusPage() {
       }
 
       const json = await res.json();
-      const parsed: SyllabusData = json.data || json;
+      const parsed: SyllabusData = json;
       setData(parsed);
 
       // Default expand the first subject
