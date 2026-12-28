@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.academic import AcademicYear, Class, Section, Stream
 from app.models.student_lifecycle import (
@@ -84,6 +85,7 @@ class StudentLifecycleService:
         # Get guardians
         g_stmt = (
             select(GuardianRelationship)
+            .options(selectinload(GuardianRelationship.guardian_profile))
             .where(
                 GuardianRelationship.student_id == student_id,
                 GuardianRelationship.school_id == school_id,

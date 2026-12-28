@@ -5,7 +5,9 @@ Last updated: 28 December 2026. Update this file at the end of each work session
 ## Repository
 
 - Branch `main` tracks `origin` (`hkhlifo/School-Management-Software-WebKoder-2026`). `upstream` is `webkoder2026-del/school-management-sofftware`.
-- Component 03 work is on the local branch `feature/component-03-ses`. It is not pushed. Commits up to `0f1732c` hold 03A–03E. The hardening listed under "Uncommitted changes" is not committed yet.
+- Component 03 work and the later fixes are on `feature/component-03-ses`, pushed to `origin`. [PR #1](https://github.com/hkhlifo/School-Management-Software-WebKoder-2026/pull/1) in the fork targets `main` and is open.
+- The later fixes are listed under "Changes after `8f2ec31`".
+- The pull request to `upstream` waits until the whole project is tested in the fork and the owner approves it.
 - Work on feature branches and commit after each major change, but only with explicit approval.
 - No CI/CD workflows exist. `backend/scripts/start_prod.sh` runs the migrations, the bootstrap and Uvicorn. `backend/scripts/start_ses_worker.sh` runs the SES worker.
 
@@ -90,16 +92,17 @@ With live sending off, the outbox only runs against a marked disposable simulati
 - The repository sits inside a OneDrive-redirected Desktop folder. Keep it out of cloud sync, or move it, so `backend/.env` is never uploaded.
 - Routed (02E) school and worker sessions set the school context, so sender registration works under `DATABASE_PRINCIPAL_ROUTING=1`. School logins need `EXECUTE` on `ses_identity_claim_conflicts(text)`.
 
-## Uncommitted changes
+## Changes after `8f2ec31`
 
-- `principal_sessions.py`: school context on routed sessions; pooler options.
-- `runtime_security.py`, `session.py`: transaction pooler options.
-- `ses_provider.py`, `email_delivery_provider.py`, `notification_outbox_processor.py`: account-level errors retried, pass halts.
-- `ses_dispatch.py`: per-pass account check and daily quota budget.
-- `provision_ses_infrastructure.py`: opt-in CloudWatch alarms.
-- New `app/cli/migration_preflight.py`.
-- Tests: `test_ses_provider.py`, `test_ses_provisioning.py`, `test_ses_outbox_dispatch.py`, `test_database_principals.py`, `test_database_runtime_security.py`.
-- `.env.example`, `.gitignore`, this file and the tracker.
+- `backend/app/api/v1/super_admin/tenants.py`: in-app school onboarding failed with a 500 on databases without the old `schools` columns (`board`, `city`, `address`, `phone`, `email`, `affiliation_no`). It now writes only the columns that exist, and sets `effective_from` on the admission number format.
+- `backend/app/api/v1/principal/timetable.py`: the section timetable failed in any school with no bell schedule. It now creates the default one.
+- `backend/app/services/student_lifecycle.py`: `GET /students/{id}` failed for any student with a guardian.
+- `backend/app/api/v1/teacher/routes.py`: `POST /teacher/homework` failed because its audit entry had no homework ID. Not retested since the fix. The teacher screen uses `/teacher/assignments`, which works.
+- New `backend/tests/test_tenant_onboarding_schema.py`: onboarding with and without the old columns.
+- New `backend/tests/test_new_school_first_use.py`: the first timetable view and student details.
+- New `backend/tests/conftest.py`: tests no longer pick up `TRUST_CLOUDFLARE`, `SES_ENABLED` and `SES_LIVE_SENDING` from a developer's `backend/.env`.
+- `super_admin/backend/tests/test_erp_sync_schools_schema.py`: the fake session was missing `scalar`, so two tests failed.
+- The `next-env.d.ts` files change on every Next.js build. Leave them out of commits.
 
 ## Verification (28 December 2026)
 
@@ -108,6 +111,20 @@ With live sending off, the outbox only runs against a marked disposable simulati
 - `migration_preflight` run against a reachable empty PostgreSQL 17: it reported pending migrations and flagged a shared superuser role and a missing `sms_app_runtime`.
 - Verified against real AWS (read-only): account state, quota, identities, configuration set, event destination, SNS, SQS, IAM and `.env` match.
 - Verified against the target database: nothing. It is not reachable.
+- Whole project on the laptop, with test databases and email off:
+  - full backend suite: 253 passed, 2 skipped. It ran before the timetable, student details and homework fixes.
+  - super admin backend: 9 passed. Both web apps build.
+  - live check of all four servers: 25 of 25
+  - 136 readable API endpoints returned 200 across all six roles, with no server errors
+- Not tested: screens in a real browser, file storage, push notifications, online payments and real email.
+
+## Known gaps
+
+- Some saves finish just after the API replies, so an immediate next request can miss the new record. Seen with fee structures: assigning one straight after creating it returned 404, then worked.
+- No screen or API creates a parent login. Admission saves only the guardian's contact details.
+- A new database cannot be built from the migrations alone. Migration 001 needs existing tables, and none creates `cashier_sessions` or `pos_cash_transactions`.
+- `backend/app/services/admission_number.py` leaves out `effective_from`. It fails only for a school with no number format, on a database where that column has no default.
+- `frontend` uses Next.js 16.4.4, which has 7 moderate security advisories.
 
 ## Production activation steps
 

@@ -132,8 +132,9 @@ async def _resolve_section_bell_schedule(
             )
             session.add(sl)
             created_slots.append(sl)
-        template.slots = created_slots
         await session.commit()
+        # Touching template.slots here would lazy-load it, which an async session cannot do.
+        return template, created_slots
 
     sorted_slots = sorted(template.slots, key=lambda s: s.order_index) if template.slots else []
     return template, sorted_slots

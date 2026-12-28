@@ -971,6 +971,7 @@ async def create_homework(
         attachment_url=payload.attachment_url,
     )
     session.add(hw)
+    await session.flush()  # generates hw.id, which the audit entry requires
 
     audit = AuditLog(
         id=generate_id("aud"),

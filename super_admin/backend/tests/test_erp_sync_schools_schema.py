@@ -33,6 +33,11 @@ class _FakeErpSession:
             res.scalar_one.return_value = "ct-resolved"
         return res
 
+    async def scalar(self, statement, params=None):
+        # Deletion-protection lookups: a new school has no tenant row and no deletion audit.
+        self.calls.append((str(statement), params))
+        return None
+
 
 def _make_school(board: str | None = "CBSE", city: str | None = "Belagavi") -> SimpleNamespace:
     return SimpleNamespace(
