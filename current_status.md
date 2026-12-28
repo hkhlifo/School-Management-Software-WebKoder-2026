@@ -115,7 +115,7 @@ With live sending off, the outbox only runs against a marked disposable simulati
   - The attendance, homework, syllabus and fees pages crashed for every parent.
   - The family fee view returned a 500.
   - A saved child from another account caused a sign-in loop.
-  - A fee record with no breakdown was split into three invented terms with fixed dates, which showed false overdue notices. It now shows the real amount and due date.
+  - A fee record with no breakdown was split into three invented terms with fixed dates, which showed false overdue notices to parents and students. Both now see the real amount and due date. Test: `backend/tests/test_fee_ledger_without_breakdown.py` (no database needed).
   - The admission form dropped the guardian's phone number. It now saves the phone and email.
 
 ## Verification (28 December 2026)
@@ -130,13 +130,12 @@ With live sending off, the outbox only runs against a marked disposable simulati
   - super admin backend: 9 passed. Both web apps build.
   - live check of all four servers: 25 of 25
   - 136 readable API endpoints returned 200 across all six roles, with no server errors
-- Parent logins: 3 end-to-end API tests passed. In a real browser: create login, sign in, forced password change, remove access and add by phone all worked, and all 8 parent pages opened. The full backend suite was not rerun after this work.
+- Parent logins: 3 end-to-end API tests passed. In a real browser: create login, sign in, forced password change, remove access and add by phone all worked, and all 8 parent pages opened. The student fee fix was tested through its API code and a type check, not in a browser. The full backend suite was not rerun after this work.
 - Not tested: the other roles' screens in a real browser, file storage, push notifications, online payments and real email.
 
 ## Known gaps
 
 - Parent logins are created one at a time. There is no bulk creation, and the panel is only on the admin Students page.
-- `backend/app/api/v1/student/fees.py` still splits a fee record into three invented terms, so students can see false overdue notices.
 - The parent fee API still returns a Section 80C figure that is a fixed 75% of any payment. The parent page no longer shows it.
 - The banner on the student queries and results pages is white text on white (`bg-linear-to-r` is Tailwind 4 syntax; the project uses 3.4).
 - A new database cannot be built from the migrations alone. Migration 001 needs existing tables, and none creates `cashier_sessions` or `pos_cash_transactions`.
