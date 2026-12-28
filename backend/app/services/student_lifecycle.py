@@ -26,6 +26,7 @@ from app.schemas.student_enrollment import (
     StudentProfileResponse,
 )
 from app.services.audit import record_audit_log
+from app.services.parent_login import login_id_of
 
 
 class StudentLifecycleService:
@@ -95,8 +96,15 @@ class StudentLifecycleService:
         g_res = await session.execute(g_stmt)
         guardians = g_res.scalars().all()
 
+        login_ids = [g.guardian_profile.user_id for g in guardians if g.guardian_profile and g.guardian_profile.user_id]
+        logins = {
+            u.id: u
+            for u in await session.scalars(select(User).where(User.school_id == school_id, User.id.in_(login_ids)))
+        }
+
         guardian_resps: List[GuardianRelationshipResponse] = []
         for g in guardians:
+            login = logins.get(g.guardian_profile.user_id) if g.guardian_profile else None
             perms = [p.permission_code for p in g.permissions if p.revoked_at is None]
             guardian_resps.append(
                 GuardianRelationshipResponse(
@@ -111,6 +119,8 @@ class StudentLifecycleService:
                     contact_phone=g.guardian_profile.relationship_contact_phone if g.guardian_profile else None,
                     contact_email=g.guardian_profile.relationship_contact_email if g.guardian_profile else None,
                     permissions=perms,
+                    login_id=login_id_of(login) if login else None,
+                    login_pending=bool(login and login.must_change_password),
                 )
             )
 

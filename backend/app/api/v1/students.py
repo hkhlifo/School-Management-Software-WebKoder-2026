@@ -44,6 +44,8 @@ from app.schemas.student_enrollment import (
     LoginRequest,
     OTPChallengeRequest,
     OTPVerifyRequest,
+    ParentLoginCreateRequest,
+    ParentLoginResponse,
     PlacementChangeRequest,
     RolloverPreviewResponse,
     RolloverRunRequest,
@@ -54,6 +56,7 @@ from app.schemas.student_enrollment import (
 )
 from app.services.credential import CredentialService
 from app.services.guardian_service import GuardianService
+from app.services.parent_login import ParentLoginService
 from app.services.rollover_engine import RolloverEngine
 from app.services.student_admission import StudentAdmissionService
 from app.services.student_lifecycle import StudentLifecycleService
@@ -711,6 +714,62 @@ async def transition_lifecycle(
         request_id=get_request_id(request),
     )
     return ApiResponse(data={"id": prof.id, "lifecycle_status": prof.lifecycle_status}, message=f"Transitioned to {prof.lifecycle_status}.")
+
+
+# ---------------------------------------------------------------------------
+# PARENT LOGINS
+# ---------------------------------------------------------------------------
+
+@router.post("/{student_id}/parent-logins", response_model=ApiResponse[ParentLoginResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_principal)])
+async def create_parent_login(
+    request: Request,
+    student_id: str,
+    payload: ParentLoginCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+    school_id: str = Depends(require_school_id),
+):
+    resp = await ParentLoginService.create(
+        session, school_id, student_id, payload, get_current_user_id(), get_request_id(request)
+    )
+    return ApiResponse(
+        data=resp,
+        message="Parent login created."
+        if resp.temporary_password
+        else "This parent already had a login. The student was added to it.",
+    )
+
+
+@router.post("/{student_id}/parent-logins/{relationship_id}/reset-password", response_model=ApiResponse[ParentLoginResponse], dependencies=[Depends(require_principal)])
+async def reset_parent_login_password(
+    request: Request,
+    student_id: str,
+    relationship_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    school_id: str = Depends(require_school_id),
+):
+    resp = await ParentLoginService.reset_password(
+        session, school_id, student_id, relationship_id, get_current_user_id(), get_request_id(request)
+    )
+    return ApiResponse(data=resp, message="Parent password reset.")
+
+
+@router.delete("/{student_id}/parent-logins/{relationship_id}", response_model=ApiResponse[Dict[str, Any]], dependencies=[Depends(require_principal)])
+async def remove_parent_login(
+    request: Request,
+    student_id: str,
+    relationship_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    school_id: str = Depends(require_school_id),
+):
+    account_closed = await ParentLoginService.remove(
+        session, school_id, student_id, relationship_id, get_current_user_id(), get_request_id(request)
+    )
+    return ApiResponse(
+        data={"account_closed": account_closed},
+        message="Parent login removed."
+        if account_closed
+        else "Access to this student removed. The parent can still see their other children.",
+    )
 
 
 # ---------------------------------------------------------------------------

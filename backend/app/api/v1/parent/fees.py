@@ -138,43 +138,28 @@ async def _build_ward_installments(
                     "is_overdue": is_overdue and item_bal > 0,
                 }
             )
-    else:
-        # 3 Standard Institutional Academic Terms
-        term_splits = [
-            ("Term 1: Admission & Tuition Fee", 0.40, date(2026, 6, 30)),
-            ("Term 2: Mid-Year Academic & Lab Fee", 0.30, date(2026, 10, 31)),
-            ("Term 3: Final Assessment & Activity Fee", 0.30, ledger.due_date),
-        ]
-        cum_paid = paid_amount
-        for idx, (t_name, ratio, d_date) in enumerate(term_splits):
-            inst_due = round(total_amount * ratio, 2)
-            if idx == len(term_splits) - 1:
-                assigned_prev = sum(round(total_amount * r, 2) for _, r, _ in term_splits[:-1])
-                inst_due = round(total_amount - assigned_prev, 2)
-
-            inst_paid = min(cum_paid, inst_due)
-            cum_paid -= inst_paid
-            inst_bal = max(0.0, round(inst_due - inst_paid, 2))
-            term_overdue = date.today() > d_date and inst_bal > 0
-
-            inst_status = "PAID" if inst_bal <= 0 else ("PARTIAL" if inst_paid > 0 else "PENDING")
-            if term_overdue:
-                inst_status = "OVERDUE"
-
-            installments.append(
-                {
-                    "installment_id": f"{ledger.id}:term-{idx + 1}",
-                    "raw_ledger_id": str(ledger.id),
-                    "installment_name": t_name,
-                    "fee_head_name": "Composite Academic Fee",
-                    "due_date": d_date.isoformat(),
-                    "amount_due": inst_due,
-                    "amount_paid": inst_paid,
-                    "balance_amount": inst_bal,
-                    "status": inst_status,
-                    "is_overdue": term_overdue,
-                }
-            )
+    elif total_amount > 0:
+        # No itemised breakdown: show the recorded amount and its real due date.
+        if pending_balance <= 0:
+            ledger_status = "PAID"
+        elif is_overdue:
+            ledger_status = "OVERDUE"
+        else:
+            ledger_status = "PARTIAL" if paid_amount > 0 else "PENDING"
+        installments.append(
+            {
+                "installment_id": f"{ledger.id}:full",
+                "raw_ledger_id": str(ledger.id),
+                "installment_name": "School fees",
+                "fee_head_name": "School fees",
+                "due_date": ledger.due_date.isoformat(),
+                "amount_due": total_amount,
+                "amount_paid": paid_amount,
+                "balance_amount": pending_balance,
+                "status": ledger_status,
+                "is_overdue": is_overdue,
+            }
+        )
 
     return installments
 
@@ -203,15 +188,18 @@ async def get_parent_fee_ledger(
             StudentGuardian.access_status == "ACTIVE",
         )
         guardians = (await session.execute(stmt_links)).scalars().all()
-        student_ids = [g.student_id for g in guardians]
-
-        if not student_ids:
-            # Fallback to GuardianRelationship
-            stmt_gr = select(GuardianRelationship).where(
-                GuardianRelationship.guardian_id == user_id,
+        stmt_gr = (
+            select(GuardianRelationship)
+            .join(GuardianProfile, GuardianRelationship.guardian_profile_id == GuardianProfile.id)
+            .where(
+                GuardianProfile.user_id == user_id,
+                GuardianRelationship.status == "ACTIVE",
+                GuardianRelationship.access_status == "ACTIVE",
+                GuardianRelationship.verification_status.in_(("OTP_VERIFIED", "ADMIN_APPROVED")),
             )
-            grs = (await session.execute(stmt_gr)).scalars().all()
-            student_ids = [gr.student_id for gr in grs]
+        )
+        grs = (await session.execute(stmt_gr)).scalars().all()
+        student_ids = list(dict.fromkeys(link.student_id for link in [*guardians, *grs]))
 
         all_installments: List[Dict[str, Any]] = []
         family_wards: List[Dict[str, Any]] = []

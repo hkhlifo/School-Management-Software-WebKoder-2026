@@ -123,7 +123,7 @@ export default function ParentAssignmentsPage() {
         }
 
         const json = await res.json();
-        setData(json.data || json);
+        setData(json);
       } catch (err: any) {
         console.error("Assignments fetch error", err);
         setError(err.message || "An unexpected error occurred.");

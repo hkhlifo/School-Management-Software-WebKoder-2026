@@ -7,7 +7,7 @@ Last updated: 28 December 2026. Update this file at the end of each work session
 - Branch `main` tracks `origin` (`hkhlifo/School-Management-Software-WebKoder-2026`). `upstream` is `webkoder2026-del/school-management-sofftware`.
 - Component 03 work and the later fixes are on `feature/component-03-ses`, pushed to `origin`. [PR #1](https://github.com/hkhlifo/School-Management-Software-WebKoder-2026/pull/1) in the fork targets `main` and is open.
 - The later fixes are listed under "Changes after `8f2ec31`".
-- The pull request to `upstream` waits until the whole project is tested in the fork and the owner approves it.
+- [PR #1](https://github.com/webkoder2026-del/school-management-sofftware/pull/1) in `upstream` targets `main` from the branch `component-03-ses-email`. Commits on `feature/component-03-ses` reach it only when that branch is updated too.
 - Work on feature branches and commit after each major change, but only with explicit approval.
 - No CI/CD workflows exist. `backend/scripts/start_prod.sh` runs the migrations, the bootstrap and Uvicorn. `backend/scripts/start_ses_worker.sh` runs the SES worker.
 
@@ -105,6 +105,19 @@ With live sending off, the outbox only runs against a marked disposable simulati
 - `super_admin/backend/tests/test_erp_sync_schools_schema.py`: the fake session was missing `scalar`, so two tests failed.
 - The `next-env.d.ts` files change on every Next.js build. Leave them out of commits.
 
+## Parent logins
+
+- Where: the admin Students page. Open a student, then "Parents & Portal Logins". Actions: create login, reset password, remove access, add another parent.
+- The login ID is an email or a phone number. The password is shown once and must be changed at first sign-in. No email is sent, so the school hands it over.
+- One parent account covers all of the parent's children in a school. Removing access to the last child closes the account.
+- API: `POST /api/v1/students/{id}/parent-logins`, `POST .../{relationship_id}/reset-password` and `DELETE .../{relationship_id}`, for principals and admins. Code in `backend/app/services/parent_login.py`, tests in `backend/tests/test_parent_login.py`. No migration is needed.
+- Fixed on the way, because no parent could sign in before:
+  - The attendance, homework, syllabus and fees pages crashed for every parent.
+  - The family fee view returned a 500.
+  - A saved child from another account caused a sign-in loop.
+  - A fee record with no breakdown was split into three invented terms with fixed dates, which showed false overdue notices. It now shows the real amount and due date.
+  - The admission form dropped the guardian's phone number. It now saves the phone and email.
+
 ## Verification (28 December 2026)
 
 - Locally tested without a database: SES adapter, error mapping, pass halting, account and quota gate, alarm definitions and pooler options (57 tests).
@@ -117,11 +130,15 @@ With live sending off, the outbox only runs against a marked disposable simulati
   - super admin backend: 9 passed. Both web apps build.
   - live check of all four servers: 25 of 25
   - 136 readable API endpoints returned 200 across all six roles, with no server errors
-- Not tested: screens in a real browser, file storage, push notifications, online payments and real email.
+- Parent logins: 3 end-to-end API tests passed. In a real browser: create login, sign in, forced password change, remove access and add by phone all worked, and all 8 parent pages opened. The full backend suite was not rerun after this work.
+- Not tested: the other roles' screens in a real browser, file storage, push notifications, online payments and real email.
 
 ## Known gaps
 
-- No screen or API creates a parent login. Admission saves only the guardian's contact details.
+- Parent logins are created one at a time. There is no bulk creation, and the panel is only on the admin Students page.
+- `backend/app/api/v1/student/fees.py` still splits a fee record into three invented terms, so students can see false overdue notices.
+- The parent fee API still returns a Section 80C figure that is a fixed 75% of any payment. The parent page no longer shows it.
+- The banner on the student queries and results pages is white text on white (`bg-linear-to-r` is Tailwind 4 syntax; the project uses 3.4).
 - A new database cannot be built from the migrations alone. Migration 001 needs existing tables, and none creates `cashier_sessions` or `pos_cash_transactions`.
 - `backend/app/services/admission_number.py` leaves out `effective_from`. It fails only for a school with no number format, on a database where that column has no default.
 - `frontend` uses Next.js 16.4.4, which has 7 moderate security advisories.

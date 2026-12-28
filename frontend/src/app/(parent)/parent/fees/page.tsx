@@ -17,26 +17,57 @@ import {
 } from "lucide-react";
 import type { SchoolProfile } from "@/lib/schoolBranding";
 
-interface FeeHeadBreakdown {
-  head_id: string;
-  name: string;
-  amount: number;
-}
-
-interface PaymentHistoryItem {
-  id: string;
-  amount: number;
-  payment_mode: string;
-  transaction_ref?: string | null;
-  receipt_number: string;
-  receipt_hash?: string | null;
-  created_at: string;
-}
-
 interface PaymentConfirmation {
   id: string;
   receipt_id: string;
   message: string;
+}
+
+interface FeeLedgerSummary {
+  total_annual_fee: number;
+  total_paid_amount: number;
+  total_pending_balance: number;
+  overdue_amount: number;
+}
+
+interface LedgerReceipt {
+  receipt_id: string;
+  receipt_number: string;
+}
+
+interface LedgerInstallment {
+  installment_id: string;
+  installment_name: string;
+  due_date: string;
+  amount_due: number;
+  amount_paid: number;
+  balance_amount: number;
+  status: "PAID" | "PARTIAL" | "PENDING" | "OVERDUE";
+  is_overdue: boolean;
+  student_id?: string;
+}
+
+interface LedgerStudent {
+  student_id: string;
+  student_name: string;
+  admission_number: string;
+  class_name: string;
+  is_financial_payer: boolean;
+}
+
+// GET /parent/fees/ledger answers for one student, or for every child of this parent.
+interface StudentLedger extends LedgerStudent {
+  mode: "SCOPED";
+  summary: FeeLedgerSummary;
+  installments: LedgerInstallment[];
+  receipts: LedgerReceipt[];
+}
+
+interface FamilyLedger {
+  mode: "FAMILY";
+  family_summary: FeeLedgerSummary;
+  wards: (LedgerStudent & { pending_balance: number })[];
+  installments: LedgerInstallment[];
 }
 
 interface InstallmentItem {
@@ -46,12 +77,8 @@ interface InstallmentItem {
   amount: number;
   paid_amount: number;
   balance: number;
-  status: "PAID" | "PARTIALLY_PAID" | "UNPAID" | string;
+  status: LedgerInstallment["status"];
   is_overdue: boolean;
-  fee_heads: FeeHeadBreakdown[];
-  payments: PaymentHistoryItem[];
-  student_id?: string;
-  student_name?: string;
 }
 
 interface WardLedger {
@@ -59,70 +86,65 @@ interface WardLedger {
   admission_number: string;
   full_name: string;
   class_name: string;
-  section_name: string;
   is_financial_payer: boolean;
-  total_receivable: number;
-  total_paid: number;
   total_outstanding: number;
   installments: InstallmentItem[];
-}
-
-interface FeeLedgerSummary {
-  total_receivable: number;
-  total_paid: number;
-  total_outstanding: number;
-  overdue_balance: number;
-  currency: string;
-  currency_symbol: string;
+  receipts: LedgerReceipt[];
 }
 
 interface ReceiptDetails {
-  receipt_id: string;
-  receipt_number: string;
-  verification_hash: string;
-  generated_at: string;
-  payment_date: string;
-  payment_mode: string;
-  transaction_ref?: string | null;
-  amount_paid: number;
-  currency: string;
-  currency_symbol: string;
   school_profile?: SchoolProfile | null;
   school: {
-    school_name: string;
+    name: string;
     affiliation_number?: string | null;
     school_code?: string | null;
     address?: string | null;
   };
-  section_80c_tax_breakdown?: {
-    school_pan?: string | null;
-    section_80c_registration_no?: string | null;
+  receipt: {
+    receipt_number: string;
+    paid_at: string;
+    amount_paid: number;
+    payment_mode: string;
+    verification_hash: string;
   };
   student: {
-    student_id: string;
     admission_number: string;
     full_name: string;
     class_name: string;
     section_name: string;
   };
-  payer: {
+  guardian: {
     guardian_name: string;
-    relationship_type: string;
+    relationship: string;
   };
-  installment: {
-    id: string;
-    title: string;
-    total_amount: number;
-    new_balance: number;
-    fee_heads: FeeHeadBreakdown[];
-  };
-  tax_deduction_section_80c: {
-    eligible: boolean;
-    section: string;
-    tuition_fee_amount: number;
-    eligible_for_tax_rebate: boolean;
-    note: string;
-  };
+}
+
+function toWards(ledger: StudentLedger | FamilyLedger): WardLedger[] {
+  const toWard = (student: LedgerStudent, outstanding: number, receipts: LedgerReceipt[]): WardLedger => ({
+    student_id: student.student_id,
+    admission_number: student.admission_number,
+    full_name: student.student_name,
+    class_name: student.class_name,
+    is_financial_payer: student.is_financial_payer,
+    total_outstanding: outstanding,
+    installments: ledger.installments
+      .filter((i) => i.amount_due > 0 && (!i.student_id || i.student_id === student.student_id))
+      .map((i) => ({
+        id: i.installment_id,
+        title: i.installment_name,
+        due_date: i.due_date,
+        amount: i.amount_due,
+        paid_amount: i.amount_paid,
+        balance: i.balance_amount,
+        status: i.status,
+        is_overdue: i.is_overdue,
+      })),
+    receipts,
+  });
+
+  return ledger.mode === "FAMILY"
+    ? ledger.wards.map((ward) => toWard(ward, ward.pending_balance, []))
+    : [toWard(ledger, ledger.summary.total_pending_balance, ledger.receipts)];
 }
 
 export default function ParentFeesPage() {
@@ -130,7 +152,6 @@ export default function ParentFeesPage() {
   const [error, setError] = useState<string | null>(null);
   const [includeAllWards, setIncludeAllWards] = useState(false);
   const [isFinancialPayer, setIsFinancialPayer] = useState(true);
-  const [permissionWarning, setPermissionWarning] = useState<string | null>(null);
   const [summary, setSummary] = useState<FeeLedgerSummary | null>(null);
   const [wards, setWards] = useState<WardLedger[]>([]);
   const [confirmations, setConfirmations] = useState<PaymentConfirmation[]>([]);
@@ -188,14 +209,14 @@ export default function ParentFeesPage() {
         throw new Error(errJson.detail || "Failed to load fee ledger.");
       }
 
-      const data = await res.json();
-      setIsFinancialPayer(Boolean(data.is_financial_payer));
-      setPermissionWarning(data.permission_warning || null);
-      setSummary(data.summary || null);
-      setWards(data.wards || []);
+      const ledger: StudentLedger | FamilyLedger = await res.json();
+      const ledgerWards = toWards(ledger);
+      setIsFinancialPayer(ledgerWards.some((ward) => ward.is_financial_payer));
+      setSummary(ledger.mode === "FAMILY" ? ledger.family_summary : ledger.summary);
+      setWards(ledgerWards);
 
-      if (data.wards && data.wards.length > 0 && !correctionStudentId) {
-        setCorrectionStudentId(data.wards[0].student_id);
+      if (ledgerWards.length > 0 && !correctionStudentId) {
+        setCorrectionStudentId(ledgerWards[0].student_id);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Error loading ledger.");
@@ -347,7 +368,7 @@ export default function ParentFeesPage() {
               </span>
             </div>
             <p className="text-xs text-slate-500">
-              Live installment schedules, Section 80C tax receipts, and atomic checkout
+              Installments, payments and receipts
             </p>
           </div>
         </div>
@@ -394,8 +415,8 @@ export default function ParentFeesPage() {
           <div className="text-xs">
             <p className="font-semibold">Restricted Financial Permissions</p>
             <p className="text-amber-700 mt-0.5">
-              {permissionWarning ||
-                "Your guardian profile is linked in read-only mode for academic oversight. Only the designated primary financial payer can process live payment transactions."}
+              Your guardian profile is linked in read-only mode for academic oversight. Only the designated primary
+              financial payer can process live payment transactions.
             </p>
           </div>
         </div>
@@ -410,7 +431,7 @@ export default function ParentFeesPage() {
               <Building2 className="w-4 h-4 text-slate-400" />
             </div>
             <div className="text-xl font-bold text-slate-900">
-              ₹{summary.total_receivable.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+              ₹{summary.total_annual_fee.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5">Session 2026-2027</div>
           </div>
@@ -421,7 +442,7 @@ export default function ParentFeesPage() {
               <CheckCircle2 className="w-4 h-4 text-emerald-500" />
             </div>
             <div className="text-xl font-bold text-emerald-600">
-              ₹{summary.total_paid.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+              ₹{summary.total_paid_amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
             </div>
             <div className="text-[11px] text-emerald-600/80 mt-0.5 font-medium">Receipts Verified</div>
           </div>
@@ -432,14 +453,14 @@ export default function ParentFeesPage() {
               <Clock className="w-4 h-4 text-blue-500" />
             </div>
             <div className="text-xl font-bold text-slate-900">
-              ₹{summary.total_outstanding.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+              ₹{summary.total_pending_balance.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5">Pending Installments</div>
           </div>
 
           <div
             className={`rounded-2xl border p-4 shadow-xs ${
-              summary.overdue_balance > 0
+              summary.overdue_amount > 0
                 ? "bg-rose-50/50 border-rose-200"
                 : "bg-white border-slate-200"
             }`}
@@ -447,22 +468,22 @@ export default function ParentFeesPage() {
             <div className="flex items-center justify-between text-slate-500 text-xs mb-1">
               <span>Overdue Balance</span>
               <AlertTriangle
-                className={`w-4 h-4 ${summary.overdue_balance > 0 ? "text-rose-500" : "text-slate-300"}`}
+                className={`w-4 h-4 ${summary.overdue_amount > 0 ? "text-rose-500" : "text-slate-300"}`}
               />
             </div>
             <div
               className={`text-xl font-bold ${
-                summary.overdue_balance > 0 ? "text-rose-600" : "text-slate-900"
+                summary.overdue_amount > 0 ? "text-rose-600" : "text-slate-900"
               }`}
             >
-              ₹{summary.overdue_balance.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+              ₹{summary.overdue_amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
             </div>
             <div
               className={`text-[11px] mt-0.5 ${
-                summary.overdue_balance > 0 ? "text-rose-600 font-semibold" : "text-slate-400"
+                summary.overdue_amount > 0 ? "text-rose-600 font-semibold" : "text-slate-400"
               }`}
             >
-              {summary.overdue_balance > 0 ? "Urgent Action Required" : "No overdue items"}
+              {summary.overdue_amount > 0 ? "Urgent Action Required" : "No overdue items"}
             </div>
           </div>
         </div>
@@ -544,7 +565,7 @@ export default function ParentFeesPage() {
                     <div className="flex items-center gap-2">
                       <h2 className="text-sm font-bold text-slate-900">{ward.full_name}</h2>
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/70 text-slate-700">
-                        Class {ward.class_name} • Sec {ward.section_name}
+                        {ward.class_name}
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400">Adm No: {ward.admission_number}</p>
@@ -584,7 +605,7 @@ export default function ParentFeesPage() {
                       }`}
                     >
                       <div className="flex items-start gap-3 w-full lg:w-auto">
-                        {!isPaid && isFinancialPayer && (
+                        {!isPaid && ward.is_financial_payer && (
                           <input
                             type="checkbox"
                             checked={isSelected}
@@ -606,7 +627,7 @@ export default function ParentFeesPage() {
                                 <AlertTriangle className="w-3 h-3" />
                                 OVERDUE
                               </span>
-                            ) : inst.status === "PARTIALLY_PAID" ? (
+                            ) : inst.status === "PARTIAL" ? (
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
                                 PARTIAL
                               </span>
@@ -630,37 +651,6 @@ export default function ParentFeesPage() {
                               </>
                             )}
                           </div>
-
-                          {/* Fee Head Breakdown chips */}
-                          {inst.fee_heads && inst.fee_heads.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {inst.fee_heads.map((h) => (
-                                <span
-                                  key={h.head_id}
-                                  className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200"
-                                >
-                                  {h.name}: ₹{h.amount.toFixed(2)}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          {/* Payment Receipts Chips */}
-                          {inst.payments && inst.payments.length > 0 && (
-                            <div className="flex flex-wrap gap-2 pt-1.5">
-                              {inst.payments.map((p) => (
-                                <button
-                                  key={p.id}
-                                  onClick={() => openReceiptModal(p.id)}
-                                  className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition shadow-2xs"
-                                >
-                                  <Receipt className="w-3 h-3 text-emerald-600" />
-                                  Receipt {p.receipt_number}
-                                  <ShieldCheck className="w-3 h-3 text-emerald-500 ml-0.5" />
-                                </button>
-                              ))}
-                            </div>
-                          )}
                         </div>
                       </div>
 
@@ -673,7 +663,7 @@ export default function ParentFeesPage() {
                           </span>
                         </div>
 
-                        {!isPaid && isFinancialPayer && (
+                        {!isPaid && ward.is_financial_payer && (
                           <button
                             onClick={() => {
                               setPayTarget(inst);
@@ -688,7 +678,25 @@ export default function ParentFeesPage() {
                     </div>
                   );
                 })}
+                {ward.installments.length === 0 && (
+                  <p className="p-5 text-xs text-slate-500">No fees have been recorded for this student yet.</p>
+                )}
               </div>
+
+              {ward.receipts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 px-6 py-4">
+                  {ward.receipts.map((receipt) => (
+                    <button
+                      key={receipt.receipt_id}
+                      onClick={() => openReceiptModal(receipt.receipt_id)}
+                      className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition shadow-2xs"
+                    >
+                      <Receipt className="w-3 h-3 text-emerald-600" />
+                      Receipt {receipt.receipt_number}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -807,7 +815,7 @@ export default function ParentFeesPage() {
             <div className="space-y-6 border border-slate-200 rounded-2xl p-6 bg-slate-50/30">
               <div className="text-center border-b border-slate-200 pb-4 space-y-1">
                 <h2 className="text-lg font-black text-slate-900 tracking-tight">
-                  {viewingReceipt.school_profile?.name || viewingReceipt.school.school_name}
+                  {viewingReceipt.school_profile?.name || viewingReceipt.school.name}
                 </h2>
                 <p className="text-xs text-slate-500">
                   Affiliation No:{" "}
@@ -828,12 +836,9 @@ export default function ParentFeesPage() {
                     .filter(Boolean)
                     .join(", ") || viewingReceipt.school.address || ""}
                 </p>
-                {(viewingReceipt.school_profile?.section_80c_registration_no ||
-                  viewingReceipt.section_80c_tax_breakdown?.section_80c_registration_no) && (
+                {viewingReceipt.school_profile?.section_80c_registration_no && (
                   <p className="text-[11px] font-semibold text-emerald-700">
-                    Section 80C Reg:{" "}
-                    {viewingReceipt.school_profile?.section_80c_registration_no ||
-                      viewingReceipt.section_80c_tax_breakdown?.section_80c_registration_no}
+                    Section 80C Reg: {viewingReceipt.school_profile.section_80c_registration_no}
                   </p>
                 )}
               </div>
@@ -842,28 +847,28 @@ export default function ParentFeesPage() {
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Receipt Number</span>
                   <span className="font-bold text-slate-900 font-mono text-sm">
-                    {viewingReceipt.receipt_number}
+                    {viewingReceipt.receipt.receipt_number}
                   </span>
                 </div>
                 <div className="text-right">
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Payment Date</span>
                   <span className="font-bold text-slate-900 font-mono">
-                    {viewingReceipt.payment_date}
+                    {viewingReceipt.receipt.paid_at.slice(0, 10)}
                   </span>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Student Ward</span>
                   <span className="font-bold text-slate-900">{viewingReceipt.student.full_name}</span>
                   <span className="text-slate-500 block text-[11px]">
-                    Adm: {viewingReceipt.student.admission_number} (Class {viewingReceipt.student.class_name}-
+                    Adm: {viewingReceipt.student.admission_number} ({viewingReceipt.student.class_name}-
                     {viewingReceipt.student.section_name})
                   </span>
                 </div>
                 <div className="text-right">
-                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Payer / Guardian</span>
-                  <span className="font-bold text-slate-900">{viewingReceipt.payer.guardian_name}</span>
+                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Guardian</span>
+                  <span className="font-bold text-slate-900">{viewingReceipt.guardian.guardian_name}</span>
                   <span className="text-slate-500 block text-[11px]">
-                    Relation: {viewingReceipt.payer.relationship_type}
+                    Relation: {viewingReceipt.guardian.relationship}
                   </span>
                 </div>
               </div>
@@ -879,56 +884,34 @@ export default function ParentFeesPage() {
                   <tbody className="divide-y divide-slate-100">
                     <tr>
                       <td className="py-2.5 px-3 font-semibold text-slate-800">
-                        {viewingReceipt.installment.title}
+                        Fee payment ({viewingReceipt.receipt.payment_mode.replace(/_/g, " ")})
                       </td>
                       <td className="py-2.5 px-3 text-right font-bold text-slate-900">
-                        ₹{viewingReceipt.amount_paid.toFixed(2)}
+                        ₹{viewingReceipt.receipt.amount_paid.toFixed(2)}
                       </td>
                     </tr>
-                    {viewingReceipt.installment.fee_heads?.map((h) => (
-                      <tr key={h.head_id} className="text-slate-500 text-[11px]">
-                        <td className="py-1.5 px-3 pl-6">• {h.name}</td>
-                        <td className="py-1.5 px-3 text-right">₹{h.amount.toFixed(2)}</td>
-                      </tr>
-                    ))}
                   </tbody>
                   <tfoot className="bg-slate-50 font-bold border-t border-slate-200 text-slate-900">
                     <tr>
                       <td className="py-2 px-3">Net Settled</td>
                       <td className="py-2 px-3 text-right text-emerald-600 text-sm">
-                        ₹{viewingReceipt.amount_paid.toFixed(2)}
+                        ₹{viewingReceipt.receipt.amount_paid.toFixed(2)}
                       </td>
                     </tr>
                   </tfoot>
                 </table>
               </div>
 
-              {viewingReceipt.tax_deduction_section_80c?.eligible && (
-                <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-900 space-y-1">
-                  <div className="flex items-center gap-1.5 font-bold text-emerald-800">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    Income Tax Act 1961 — Section 80C Tuition Fee Exemption
-                  </div>
-                  <p className="text-[11px] text-emerald-700 leading-relaxed">
-                    Eligible Tuition Component:{" "}
-                    <span className="font-bold text-emerald-900">
-                      ₹{viewingReceipt.tax_deduction_section_80c.tuition_fee_amount.toFixed(2)}
-                    </span>
-                    . {viewingReceipt.tax_deduction_section_80c.note}
-                  </p>
-                </div>
-              )}
-
               <div className="pt-3 border-t border-slate-200 space-y-1 text-center">
                 <span className="text-[10px] text-slate-400 uppercase tracking-widest font-semibold block">
                   Cryptographic Verification Seal (SHA-256)
                 </span>
                 <p className="font-mono text-[9px] text-slate-600 break-all select-all bg-white p-2 rounded-lg border border-slate-200">
-                  {viewingReceipt.verification_hash}
+                  {viewingReceipt.receipt.verification_hash}
                 </p>
                 <p className="text-[10px] text-slate-400">
                   Digitally issued by{" "}
-                  {viewingReceipt.school_profile?.name || viewingReceipt.school.school_name}. No
+                  {viewingReceipt.school_profile?.name || viewingReceipt.school.name}. No
                   physical signature required.
                 </p>
               </div>

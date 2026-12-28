@@ -152,7 +152,7 @@ export default function ParentAttendancePage() {
         }
 
         const json = await res.json();
-        setData(json.data || json);
+        setData(json);
       } catch (err: any) {
         console.error("Attendance fetch error", err);
         setError(err.message || "An unexpected error occurred.");
