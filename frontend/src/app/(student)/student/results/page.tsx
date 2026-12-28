@@ -506,7 +506,7 @@ export default function StudentResultsPage() {
 
       {/* 3. Class Teacher Homeroom Remarks Card */}
       {summary.homeroom_remarks && summary.homeroom_remarks.remarks_text && (
-        <div className="bg-linear-to-r from-blue-50/60 to-indigo-50/40 border border-blue-200/70 rounded-3xl p-6 sm:p-7 shadow-2xs">
+        <div className="bg-gradient-to-r from-blue-50/60 to-indigo-50/40 border border-blue-200/70 rounded-3xl p-6 sm:p-7 shadow-2xs">
           <div className="flex items-start gap-4">
             <div className="p-3 bg-blue-600 text-white rounded-2xl shadow-xs shrink-0">
               <UserCheck className="w-6 h-6" />

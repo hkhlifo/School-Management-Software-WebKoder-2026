@@ -362,7 +362,7 @@ export default function StudentAcademicQueriesPage() {
 
                 {/* Faculty Response Box */}
                 {q.teacher_reply ? (
-                  <div className="p-4 sm:p-5 bg-linear-to-r from-purple-50/60 to-indigo-50/40 rounded-2xl border border-purple-200/60 space-y-2">
+                  <div className="p-4 sm:p-5 bg-gradient-to-r from-purple-50/60 to-indigo-50/40 rounded-2xl border border-purple-200/60 space-y-2">
                     <div className="flex items-center justify-between text-xs font-bold text-purple-900">
                       <div className="flex items-center gap-2">
                         <UserCheck className="w-4 h-4 text-purple-600" />

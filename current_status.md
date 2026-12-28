@@ -126,18 +126,17 @@ With live sending off, the outbox only runs against a marked disposable simulati
 - Verified against real AWS (read-only): account state, quota, identities, configuration set, event destination, SNS, SQS, IAM and `.env` match.
 - Verified against the target database: nothing. It is not reachable.
 - Whole project on the laptop, with test databases and email off:
-  - full backend suite: 253 passed, 2 skipped. It ran before the timetable, student details, homework and save-order fixes.
+  - full backend suite, rerun after the parent login and fee fixes: 281 passed, 2 skipped. The skipped tests need a dedicated Redis broker and a disposable restore.
   - super admin backend: 9 passed. Both web apps build.
   - live check of all four servers: 25 of 25
   - 136 readable API endpoints returned 200 across all six roles, with no server errors
-- Parent logins: 3 end-to-end API tests passed. In a real browser: create login, sign in, forced password change, remove access and add by phone all worked, and all 8 parent pages opened. The student fee fix was tested through its API code and a type check, not in a browser. The full backend suite was not rerun after this work.
+- Parent logins: 3 end-to-end API tests passed. In a real browser: create login, sign in, forced password change, remove access and add by phone all worked, and all 8 parent pages opened. The student fee fix was tested through its API code and a type check, not in a browser.
 - Not tested: the other roles' screens in a real browser, file storage, push notifications, online payments and real email.
 
 ## Known gaps
 
 - Parent logins are created one at a time. There is no bulk creation, and the panel is only on the admin Students page.
 - The parent fee API still returns a Section 80C figure that is a fixed 75% of any payment. The parent page no longer shows it.
-- The banner on the student queries and results pages is white text on white (`bg-linear-to-r` is Tailwind 4 syntax; the project uses 3.4).
 - A new database cannot be built from the migrations alone. Migration 001 needs existing tables, and none creates `cashier_sessions` or `pos_cash_transactions`.
 - `backend/app/services/admission_number.py` leaves out `effective_from`. It fails only for a school with no number format, on a database where that column has no default.
 - `frontend` uses Next.js 16.4.4, which has 7 moderate security advisories.
