@@ -7,7 +7,7 @@ Last updated: 28 December 2026. Update this file at the end of each work session
 - Branch `main` tracks `origin` (`hkhlifo/School-Management-Software-WebKoder-2026`). `upstream` is `webkoder2026-del/school-management-sofftware`.
 - Component 03 work and the later fixes are on `feature/component-03-ses`, pushed to `origin`. [PR #1](https://github.com/hkhlifo/School-Management-Software-WebKoder-2026/pull/1) in the fork targets `main` and is open.
 - The later fixes are listed under "Changes after `8f2ec31`".
-- [PR #1](https://github.com/webkoder2026-del/school-management-sofftware/pull/1) in `upstream` targets `main` from the branch `component-03-ses-email`. Commits on `feature/component-03-ses` reach it only when that branch is updated too.
+- [PR #1](https://github.com/webkoder2026-del/school-management-sofftware/pull/1) was merged into `upstream` `main` on 28 December 2026 (`e50f0db`). Later work needs a new pull request there. The `upstream` repository is public.
 - Work on feature branches and commit after each major change, but only with explicit approval.
 - No CI/CD workflows exist. `backend/scripts/start_prod.sh` runs the migrations, the bootstrap and Uvicorn. `backend/scripts/start_ses_worker.sh` runs the SES worker.
 
@@ -52,22 +52,20 @@ With live sending off, the outbox only runs against a marked disposable simulati
 - Permanent bounces and complaints suppress the address for that school and cancel its reminders. Transient bounces mark the attempt failed. Events are deduplicated by SNS message ID and matched to one school through `ses_event_resolve_attempt`, then checked against the stored sender, recipient and configuration set.
 - The SES account suppression list (bounce, complaint) is also on in the configuration set.
 
-## AWS (us-east-1)
+## AWS
 
-- Admin profile `vasii` (SSO, expires often: run `aws sso login --profile vasii`). Do not use the `default` profile.
-- Resources, checked 23 December 2026 and matching `backend/.env`:
-  - configuration set `webkoder-notifications`: TLS required, reputation metrics on, suppression for bounce and complaint
-  - SNS topic `webkoder-ses-events` (signature v2), subscribed by SQS with raw delivery off
-  - event destination `webkoder-sns` for send, reject, bounce, complaint, delivery, delay and rendering failure
-  - SQS `webkoder-ses-events` (encrypted, 5 receives then DLQ) and DLQ `webkoder-ses-events-dlq`
-  - IAM user `webkoder-ses-app` with three inline policies and one active key
-- `webkoder.in` is a verified SES domain identity with DKIM. Its default configuration set is `my-first-configuration-set`; the app always names `webkoder-notifications`.
+- This repository is public. Resource names, the login profile and the support case number are kept out of it. Ask the owner for them.
+- In place, and matching `backend/.env` when checked on 23 December 2026:
+  - a configuration set with TLS required, reputation metrics, and suppression for bounces and complaints
+  - an SNS topic (signature v2) that receives the delivery events and feeds an encrypted SQS queue with a dead-letter queue
+  - an IAM user for the app
+- The sending domain is verified in SES with DKIM.
 - No SES tenants exist yet. They are created when a school registers a sender.
-- Not yet created: CloudWatch alarms. Run with approval: `python -m app.cli.provision_ses_infrastructure --profile vasii --region us-east-1 --account <id> --alarms [--alarm-email <address>]` from `backend/`. It adds bounce rate ≥ 5%, complaint rate ≥ 0.1% and any DLQ message alarms, plus topic `webkoder-ses-alarms`. Everything else it touches is idempotent.
+- Not yet created: CloudWatch alarms. Run with approval from `backend/`: `python -m app.cli.provision_ses_infrastructure --profile <profile> --region <region> --account <id> --alarms [--alarm-email <address>]`. It adds alarms for bounce rate ≥ 5%, complaint rate ≥ 0.1% and any dead-letter message. Everything else it touches is idempotent.
 
 ### SES production access
 
-- 28 December 2026: `ProductionAccessEnabled` is false and the review status is still `DENIED` under case `179804760600158`. The case shows Resolved in Support Center, which means closed, not approved.
+- 28 December 2026: `ProductionAccessEnabled` is false and the review status is still `DENIED`. The support case shows Resolved in Support Center, which means closed, not approved.
 - Quota: 200 messages per 24 hours, 1 per second, verified recipients only. Sending enabled, enforcement `HEALTHY`.
 - The case reply can only be read in the console. The Support API needs a paid support plan.
 - Once approved, the worker detects it on its next pass. No code change is needed.
