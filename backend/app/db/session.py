@@ -5,6 +5,7 @@ from typing import Any, AsyncGenerator, Optional
 from uuid import UUID
 
 import jwt
+from fastapi import Depends
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from sqlalchemy import event, text
@@ -136,13 +137,16 @@ async def _legacy_db_session() -> AsyncGenerator[AsyncSession, None]:
             yield session
 
 
-async def get_db_session(request: Request = None) -> AsyncGenerator[AsyncSession, None]:
+# A session commits when it closes. By default FastAPI closes a "yield" dependency after it has sent
+# the response, so a client could act on data that was not saved yet, and a failed commit still looked
+# like a success. The sessions below are opened with scope="function", which closes them first.
+
+
+async def _open_school_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
     if not principal_routing_enabled():
         async with _legacy_db_session() as session:
             yield session
         return
-    if request is None:
-        raise HTTPException(401, "School authentication required")
     auth = request.headers.get("Authorization", "")
     bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else None
     token = bearer or request.cookies.get(COOKIE_NAME) or request.cookies.get("auth_token")
@@ -161,6 +165,12 @@ async def get_db_session(request: Request = None) -> AsyncGenerator[AsyncSession
         yield session
 
 
+async def get_db_session(
+    session: AsyncSession = Depends(_open_school_session, scope="function"),
+) -> AsyncSession:
+    return session
+
+
 @asynccontextmanager
 async def _service_db_session(purpose: str):
     if principal_routing_enabled():
@@ -171,21 +181,27 @@ async def _service_db_session(purpose: str):
             yield session
 
 
-async def get_login_db_session():
-    async with _service_db_session("login") as session:
-        yield session
+def _service_session(purpose: str):
+    async def open_session() -> AsyncGenerator[AsyncSession, None]:
+        async with _service_db_session(purpose) as session:
+            yield session
+
+    return Depends(open_session, scope="function")
 
 
-async def get_platform_db_session():
-    async with _service_db_session("platform") as session:
-        yield session
+async def get_login_db_session(session: AsyncSession = _service_session("login")) -> AsyncSession:
+    return session
 
 
-async def get_platform_login_db_session():
-    async with _service_db_session("platform_login") as session:
-        yield session
+async def get_platform_db_session(session: AsyncSession = _service_session("platform")) -> AsyncSession:
+    return session
 
 
-async def get_public_token_db_session():
-    async with _service_db_session("token") as session:
-        yield session
+async def get_platform_login_db_session(
+    session: AsyncSession = _service_session("platform_login"),
+) -> AsyncSession:
+    return session
+
+
+async def get_public_token_db_session(session: AsyncSession = _service_session("token")) -> AsyncSession:
+    return session
