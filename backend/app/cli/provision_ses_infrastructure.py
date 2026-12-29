@@ -29,6 +29,7 @@ QUEUE = f"{PREFIX}-ses-events"
 DLQ = f"{PREFIX}-ses-events-dlq"
 DESTINATION = f"{PREFIX}-sns"
 APP_USER = f"{PREFIX}-ses-app"
+METRICS_NAMESPACE = "WebKoder/Email"
 WEBHOOK_PATH = "/api/v1/providers/ses/events"
 EVENT_TYPES = ["SEND", "REJECT", "BOUNCE", "COMPLAINT", "DELIVERY", "DELIVERY_DELAY", "RENDERING_FAILURE"]
 
@@ -154,6 +155,11 @@ def app_policies(region: str, account: str, topic_arn: str, queue_arn: str) -> d
             ], "Resource": queue_arn},
             {"Effect": "Allow", "Action": "sns:ConfirmSubscription", "Resource": topic_arn},
         ]},
+        # PutMetricData has no resource ARNs, so the namespace condition is the limit.
+        "worker-metrics": {"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Action": "cloudwatch:PutMetricData", "Resource": "*",
+            "Condition": {"StringEquals": {"cloudwatch:namespace": METRICS_NAMESPACE}},
+        }]},
     }
 
 
@@ -199,6 +205,34 @@ def ensure_alarms(cloudwatch, sns, email: str | None) -> str:
     return topic_arn
 
 
+AT_LEAST, BELOW = "GreaterThanOrEqualToThreshold", "LessThanThreshold"
+# Published by app.workers.ses_dispatch when SES_METRICS_NAMESPACE is set.
+# name, namespace, metric, dimensions, statistic, comparison, threshold, period, periods, missing data
+WORKER_ALARMS = (
+    # The worker stopped, or it cannot reach AWS.
+    (f"{PREFIX}-worker-silent", METRICS_NAMESPACE, "WorkerHeartbeat", [], "Sum", BELOW, 1, 900, 2, "breaching"),
+    (f"{PREFIX}-worker-failures", METRICS_NAMESPACE, "WorkerFailures", [], "Sum", AT_LEAST, 1, 300, 3, "notBreaching"),
+    # Email stayed due for an hour. Quiet hours are not counted.
+    (f"{PREFIX}-email-backlog", METRICS_NAMESPACE, "OldestDueEmail", [], "Minimum", AT_LEAST, 3600, 1200, 3, "notBreaching"),
+    # Sends with an unknown result, waiting for SES events.
+    (f"{PREFIX}-emails-held", METRICS_NAMESPACE, "EmailsHeld", [], "Maximum", AT_LEAST, 10, 3600, 1, "notBreaching"),
+    (f"{PREFIX}-ses-quota", METRICS_NAMESPACE, "QuotaUsed", [], "Maximum", AT_LEAST, 80, 3600, 1, "notBreaching"),
+    (f"{PREFIX}-ses-events-age", "AWS/SQS", "ApproximateAgeOfOldestMessage",
+     [{"Name": "QueueName", "Value": QUEUE}], "Maximum", AT_LEAST, 1800, 300, 2, "notBreaching"),
+)
+
+
+def ensure_worker_alarms(cloudwatch, topic_arn: str) -> None:
+    """Worker, backlog, quota and event-queue alarms on the alarm topic from ensure_alarms."""
+    for name, namespace, metric, dimensions, statistic, comparison, threshold, period, periods, missing in WORKER_ALARMS:
+        cloudwatch.put_metric_alarm(
+            AlarmName=name, Namespace=namespace, MetricName=metric, Dimensions=dimensions,
+            Statistic=statistic, Period=period, EvaluationPeriods=periods, Threshold=threshold,
+            ComparisonOperator=comparison, TreatMissingData=missing,
+            AlarmActions=[topic_arn], OKActions=[topic_arn],
+        )
+
+
 def write_env(path: Path, values: dict[str, str]) -> None:
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     keep = [line for line in lines if line.split("=", 1)[0].strip() not in values]
@@ -214,7 +248,7 @@ def main() -> None:
     parser.add_argument("--account", required=True)
     parser.add_argument("--webhook-url")
     parser.add_argument("--write-env", type=Path)
-    parser.add_argument("--alarms", action="store_true", help="Create reputation and dead-letter alarms")
+    parser.add_argument("--alarms", action="store_true", help="Create reputation, queue and worker alarms")
     parser.add_argument("--alarm-email", help="Subscribe this address to the alarm topic")
     args = parser.parse_args()
 
@@ -231,8 +265,9 @@ def main() -> None:
     keys = ensure_app_user(session.client("iam"), app_policies(args.region, args.account, topic_arn, queue_arn),
                            args.write_env)
     if args.alarms:
-        ensure_alarms(session.client("cloudwatch"), sns, args.alarm_email)
-        print(f"Alarms ensured: {', '.join(name for name, *_ in ALARMS)}")
+        cloudwatch = session.client("cloudwatch")
+        ensure_worker_alarms(cloudwatch, ensure_alarms(cloudwatch, sns, args.alarm_email))
+        print(f"Alarms ensured: {', '.join(name for name, *_ in ALARMS + WORKER_ALARMS)}")
 
     settings = {
         "SES_ENABLED": "1",
@@ -243,6 +278,7 @@ def main() -> None:
         "SES_EVENTS_QUEUE_URL": queue_url,
         "AWS_DEFAULT_REGION": args.region,
         "SES_LIVE_SENDING": "0",
+        **({"SES_METRICS_NAMESPACE": METRICS_NAMESPACE} if args.alarms else {}),
     }
     if args.write_env:
         write_env(args.write_env, {**settings, **keys})

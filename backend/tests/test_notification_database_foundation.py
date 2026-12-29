@@ -37,6 +37,8 @@ from app.models.notifications import (
     SenderVerificationStatus,
 )
 
+from notification_schema import add_notification_setting_columns
+
 register_tenant_listeners()
 
 
@@ -188,6 +190,7 @@ async def pg_env():
     # Execute Migration 013 twice to verify idempotency and existing data preservation
     await mig_013.run_migration(database_url=test_pg_url)
     await mig_013.run_migration(database_url=test_pg_url)
+    await add_notification_setting_columns(test_pg_url)
 
     outbox_migration = importlib.import_module("app.db.migrations.018_outbox_processing")
     outbox_migration_engine = create_async_engine(test_pg_url.replace("postgresql://", "postgresql+asyncpg://", 1))

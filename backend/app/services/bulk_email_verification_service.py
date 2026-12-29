@@ -132,6 +132,21 @@ class SchoolEmailVerificationConfig:
         )
 
 
+async def verified_email_sender(session: AsyncSession, school_id: str) -> Optional[SchoolSenderIdentity]:
+    """The school's active verified email sender, its default first."""
+    return await session.scalar(
+        select(SchoolSenderIdentity)
+        .where(
+            SchoolSenderIdentity.school_id == school_id,
+            SchoolSenderIdentity.channel == NotificationChannel.EMAIL.value,
+            SchoolSenderIdentity.is_active.is_(True),
+            SchoolSenderIdentity.verification_status == SenderVerificationStatus.VERIFIED.value,
+        )
+        .order_by(SchoolSenderIdentity.is_default.desc(), SchoolSenderIdentity.created_at.asc())
+        .limit(1)
+    )
+
+
 @dataclass(frozen=True)
 class _EligibleCandidate:
     guardian_profile_id: str
@@ -1589,21 +1604,7 @@ class EmailVerificationDispatcher:
             return None, "ALREADY_VERIFIED"
 
         # 2. Resolve school's authorized verified EMAIL sender identity
-        sender_identity = (
-            await session.execute(
-                select(SchoolSenderIdentity)
-                .where(
-                    SchoolSenderIdentity.school_id == clean_school_id,
-                    SchoolSenderIdentity.channel == NotificationChannel.EMAIL.value,
-                    SchoolSenderIdentity.is_active.is_(True),
-                    SchoolSenderIdentity.verification_status
-                    == SenderVerificationStatus.VERIFIED.value,
-                )
-                .order_by(SchoolSenderIdentity.is_default.desc(), SchoolSenderIdentity.created_at.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-
+        sender_identity = await verified_email_sender(session, clean_school_id)
         if sender_identity is None:
             return None, "SENDER_IDENTITY_UNVERIFIED"
 

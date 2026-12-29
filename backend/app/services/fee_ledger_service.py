@@ -29,14 +29,17 @@ from app.models.student_lifecycle import (
 )
 from app.schemas.fee_ledger import (
     CronRunResponse,
+    FeeDueDateConfirm,
     FeeLedgerCreate,
     FeeLedgerResponse,
     FeePaymentCreate,
     FeePaymentResponse,
     FeeReminderLogResponse,
 )
+from app.services.audit import record_audit_log
 from app.services.notification_service import FeeReminderWindow, NotificationService, fee_reminder_window
 from app.services.fee_payment_posting import post_locked_payment
+from app.services.fee_payment_reversal import reversals_for
 
 
 async def _resolve_actor_id(session: AsyncSession, actor_user_id: Optional[str]) -> Optional[str]:
@@ -79,6 +82,7 @@ class FeeLedgerService:
                 )
             ledger.total_amount = data.total_amount
             ledger.due_date = data.due_date
+            ledger.due_date_confirmed = True
             if data.fee_structure_id:
                 ledger.fee_structure_id = data.fee_structure_id
             # Recalculate status
@@ -101,6 +105,7 @@ class FeeLedgerService:
                 paid_amount=Decimal("0.00"),
                 status="UNPAID",
                 due_date=data.due_date,
+                due_date_confirmed=True,
             )
             session.add(ledger)
 
@@ -122,6 +127,51 @@ class FeeLedgerService:
         )
         await session.flush()
         return ledger
+
+    @staticmethod
+    async def confirm_due_date(
+        session: AsyncSession, tenant_id: str, data: FeeDueDateConfirm, actor_user_id: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Set the real due date for one class or the whole year, which lets fee reminders use it.
+
+        Generated ledgers can hold a placeholder amount. Those are skipped until someone sets the
+        amount, so a parent is never asked for a fee the school did not decide.
+        """
+        ledger = StudentFeeLedger
+        real_total = (
+            select(func.sum(FeeStructureItem.amount))
+            .where(FeeStructureItem.fee_structure_id == ledger.fee_structure_id)
+            .scalar_subquery()
+        )
+        scope = [
+            ledger.tenant_id == tenant_id,
+            ledger.academic_year_id == data.academic_year_id,
+            ledger.total_amount > ledger.paid_amount,
+        ]
+        if data.class_id:
+            scope.append(ledger.student_id.in_(select(StudentEnrollment.student_id).where(
+                StudentEnrollment.school_id == tenant_id,
+                StudentEnrollment.academic_year_id == data.academic_year_id,
+                StudentEnrollment.class_id == data.class_id,
+            )))
+        unpaid = await session.scalar(select(func.count(ledger.id)).where(*scope)) or 0
+        ready = (await session.scalars(
+            select(ledger)
+            .where(*scope, or_(ledger.due_date_confirmed.is_(True), ledger.total_amount == real_total))
+            .order_by(ledger.id).with_for_update()
+        )).all()
+        for row in ready:
+            row.due_date = data.due_date
+            row.due_date_confirmed = True
+        await session.flush()
+        await record_audit_log(
+            session, actor_user_id, "CONFIRM_FEE_DUE_DATE", "ACADEMIC_YEAR", data.academic_year_id,
+            school_id=tenant_id, details={
+                "class_id": data.class_id, "due_date": data.due_date.isoformat(),
+                "updated": len(ready), "needs_amount": unpaid - len(ready),
+            },
+        )
+        return {"updated": len(ready), "needs_amount": unpaid - len(ready)}
 
     @staticmethod
     async def auto_sync_enrollments_to_ledgers(
@@ -254,6 +304,7 @@ class FeeLedgerService:
         ledger, s_name, adm_no, s_mobile, s_primary, c_name, ay_name, fs_name, g_name, g_phone = row
         phone = s_primary or g_phone or s_mobile or "N/A"
         parent = g_name or "Parent / Guardian"
+        reversed_ = await reversals_for(session, tenant_id, [p.id for p in ledger.payments])
         payment_items = [
             FeePaymentResponse(
                 id=p.id,
@@ -265,6 +316,8 @@ class FeeLedgerService:
                 transaction_ref=p.transaction_ref,
                 paid_at=p.paid_at,
                 notes=p.notes,
+                reversal_kind=reversed_[p.id].kind if p.id in reversed_ else None,
+                reversed_at=reversed_[p.id].reversed_at if p.id in reversed_ else None,
             )
             for p in ledger.payments
         ]
@@ -286,6 +339,7 @@ class FeeLedgerService:
             balance_amount=ledger.total_amount - ledger.paid_amount,
             status=ledger.status,
             due_date=ledger.due_date,
+            due_date_confirmed=ledger.due_date_confirmed,
             last_payment_date=ledger.last_payment_date,
             created_at=ledger.created_at,
             updated_at=ledger.updated_at,
@@ -366,6 +420,7 @@ class FeeLedgerService:
 
         stmt = stmt.order_by(StudentFeeLedger.created_at.desc()).limit(min(max(1, limit), 1000)).offset(max(0, offset))
         rows = (await session.execute(stmt)).all()
+        reversed_ = await reversals_for(session, tenant_id, [p.id for row in rows for p in row[0].payments])
 
         results: List[FeeLedgerResponse] = []
         for ledger, s_name, adm_no, s_mobile, s_primary, c_name, ay_name, fs_name, g_name, g_phone in rows:
@@ -383,6 +438,8 @@ class FeeLedgerService:
                     transaction_ref=p.transaction_ref,
                     paid_at=p.paid_at,
                     notes=p.notes,
+                    reversal_kind=reversed_[p.id].kind if p.id in reversed_ else None,
+                    reversed_at=reversed_[p.id].reversed_at if p.id in reversed_ else None,
                 )
                 for p in ledger.payments
             ]
@@ -406,6 +463,7 @@ class FeeLedgerService:
                     balance_amount=ledger.total_amount - ledger.paid_amount,
                     status=ledger.status,
                     due_date=ledger.due_date,
+                    due_date_confirmed=ledger.due_date_confirmed,
                     last_payment_date=ledger.last_payment_date,
                     created_at=ledger.created_at,
                     updated_at=ledger.updated_at,
@@ -439,12 +497,25 @@ class FeeLedgerService:
                 detail="Student fee ledger not found",
             )
 
+        # The ledger is locked, so a repeated submit of the same bank or UPI reference is caught here.
+        # Counter cash shares one drawer reference across many payments.
+        reference = (data.transaction_ref or "").strip()
+        if reference and not reference.startswith("POS-DRAWER:"):
+            same = (await session.scalars(select(FeePayment.id).where(
+                FeePayment.tenant_id == tenant_id, FeePayment.ledger_id == ledger.id,
+                FeePayment.transaction_ref == reference,
+            ))).all()
+            if len(same) > len(await reversals_for(session, tenant_id, same)):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "A payment with this transaction reference is already recorded.",
+                )
+
         valid_actor = await session.scalar(
             select(User.id).where(User.id == actor_user_id, User.school_id == tenant_id)
         ) if actor_user_id else None
         payment = await post_locked_payment(
             session, ledger, amount=data.amount, payment_mode=data.payment_mode,
-            transaction_ref=data.transaction_ref, actor_user_id=valid_actor, notes=data.notes,
+            transaction_ref=reference or None, actor_user_id=valid_actor, notes=data.notes,
         )
         receipt_num = payment.receipt_number
         remaining = ledger.total_amount - ledger.paid_amount

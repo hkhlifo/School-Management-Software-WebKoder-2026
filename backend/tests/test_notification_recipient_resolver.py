@@ -37,6 +37,8 @@ from app.services.notification_recipient_resolver import (
     RecipientEligibilityStatus,
 )
 
+from notification_schema import add_notification_setting_columns
+
 mig_013 = importlib.import_module("app.db.migrations.013_notification_database_foundation")
 mig_014 = importlib.import_module("app.db.migrations.014_email_verification_foundation")
 
@@ -231,6 +233,7 @@ async def pg_env():
         await conn.close()
 
     await mig_013.run_migration(database_url=test_pg_url)
+    await add_notification_setting_columns(test_pg_url)
     await mig_014.run_migration(database_url=test_pg_url)
 
     conn = await asyncpg.connect(test_pg_url)

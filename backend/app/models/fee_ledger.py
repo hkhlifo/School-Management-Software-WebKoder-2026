@@ -67,6 +67,10 @@ class StudentFeeLedger(Base, TenantSchoolAliasMixin):
     )
     status: Mapped[str] = mapped_column(String(30), default="UNPAID", nullable=False)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # False while due_date is the placeholder that auto-sync writes. Reminder emails need True.
+    due_date_confirmed: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     last_payment_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -107,6 +111,7 @@ class FeePayment(Base, TenantSchoolAliasMixin):
     )
     __table_args__ = (
         UniqueConstraint("tenant_id", "receipt_number", name="uq_fee_payments_tenant_receipt"),
+        UniqueConstraint("tenant_id", "id", name="uq_fee_payments_tenant_id_id"),
         Index("idx_fee_payments_tenant_student_paid_at", "tenant_id", "student_id", "paid_at"),
     )
 

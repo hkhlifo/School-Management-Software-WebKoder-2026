@@ -124,15 +124,30 @@ def _normalize_verification_status(raw_status: Optional[object]) -> str:
     return text_val
 
 
+# The school switch that must be on for each event family.
+_FAMILY_SWITCHES = {
+    "ATTENDANCE_LATE": "late_alerts_enabled",  # before ATTENDANCE: the first matching prefix wins
+    "ATTENDANCE": "attendance_alerts_enabled",
+    "FEE": "fee_reminders_enabled",
+    "PAYMENT": "payment_confirmations_enabled",
+    "HOMEWORK": "homework_alerts_enabled",
+    "EXAM": "exam_alerts_enabled",
+    "RESULT": "result_alerts_enabled",
+    "ANNOUNCEMENT": "announcements_enabled",
+}
+# The guardian permission each family needs besides RECEIVE_NOTIFICATIONS, and its reason label.
+# Fees and payments have their own payer rules below.
+_FAMILY_PERMISSIONS = {
+    "ATTENDANCE_LATE": ("VIEW_ATTENDANCE", "ATTENDANCE"),
+    "ATTENDANCE": ("VIEW_ATTENDANCE", "ATTENDANCE"),
+    "EXAM": ("VIEW_TIMETABLE", "TIMETABLE"),
+    "RESULT": ("VIEW_MARKS", "MARKS"),
+}
+
+
 def _classify_event_family(event_type: str) -> str:
     ev = (event_type or "").strip().upper()
-    if ev.startswith("ATTENDANCE"):
-        return "ATTENDANCE"
-    if ev.startswith("FEE"):
-        return "FEE"
-    if ev.startswith("PAYMENT"):
-        return "PAYMENT"
-    return "GENERAL"
+    return next((family for family in _FAMILY_SWITCHES if ev.startswith(family)), "GENERAL")
 
 
 def _evaluate_school_settings(
@@ -152,14 +167,18 @@ def _evaluate_school_settings(
     if ch == NotificationChannel.IN_APP.value and not settings.in_app_enabled:
         return "SCHOOL_CHANNEL_DISABLED"
 
-    if event_family == "ATTENDANCE" and not settings.attendance_alerts_enabled:
-        return "SCHOOL_EVENT_DISABLED"
-    if event_family == "FEE" and not settings.fee_reminders_enabled:
-        return "SCHOOL_EVENT_DISABLED"
-    if event_family == "PAYMENT" and not settings.payment_confirmations_enabled:
+    switch = _FAMILY_SWITCHES.get(event_family)
+    if switch and not getattr(settings, switch):
         return "SCHOOL_EVENT_DISABLED"
 
     return None
+
+
+def school_switch_reason(
+    settings: Optional[SchoolNotificationSetting], channel: str, event_type: str,
+) -> Optional[str]:
+    """Why the school's own switches stop this event on this channel, or None."""
+    return _evaluate_school_settings(settings, channel, _classify_event_family(event_type))
 
 
 def _evaluate_recipient_preferences(
@@ -573,12 +592,13 @@ class NotificationRecipientResolver:
                 )
                 continue
 
-            if event_family == "ATTENDANCE" and "VIEW_ATTENDANCE" not in active_perms:
+            permission, label = _FAMILY_PERMISSIONS.get(event_family, (None, ""))
+            if permission and permission not in active_perms:
                 _mark_restricted()
                 reason = (
-                    "ATTENDANCE_PERMISSION_REVOKED"
-                    if "VIEW_ATTENDANCE" in revoked_perms
-                    else "MISSING_ATTENDANCE_PERMISSION"
+                    f"{label}_PERMISSION_REVOKED"
+                    if permission in revoked_perms
+                    else f"MISSING_{label}_PERMISSION"
                 )
                 result.suppressed_recipients.append(
                     ResolvedNotificationRecipient(

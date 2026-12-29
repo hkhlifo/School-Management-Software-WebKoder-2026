@@ -27,6 +27,7 @@ from app.services.payment_gateway_service import PaymentGatewayService
 from app.services.school_branding import get_school_profile
 from app.schemas.fee_ledger import PaymentAmount
 from app.services.fee_payment_posting import post_locked_payment
+from app.services.fee_payment_reversal import reversal_summary, reversals_for
 
 router = APIRouter(prefix="/fees", tags=["Student Fees & Digital Receipts"])
 
@@ -184,6 +185,9 @@ async def get_student_fee_ledger(
             )
             ledger.payments = []
 
+    reversed_ = await reversals_for(session, ledger.tenant_id, [p.id for p in ledger.payments])
+    latest = next((p for p in ledger.payments if p.id not in reversed_), None)
+
     total_amount = float(ledger.total_amount)
     paid_amount = float(ledger.paid_amount)
     pending_balance = max(0.0, float(ledger.total_amount - ledger.paid_amount))
@@ -225,8 +229,8 @@ async def get_student_fee_ledger(
                 "status": item_status,
                 "is_overdue": is_overdue and item_bal > 0,
                 "last_payment_date": ledger.last_payment_date.isoformat() if ledger.last_payment_date else None,
-                "receipt_number": ledger.payments[0].receipt_number if ledger.payments else None,
-                "transaction_id": ledger.payments[0].transaction_ref if ledger.payments else None,
+                "receipt_number": latest.receipt_number if latest else None,
+                "transaction_id": latest.transaction_ref if latest else None,
             })
     elif total_amount > 0:
         if pending_balance <= 0:
@@ -247,8 +251,8 @@ async def get_student_fee_ledger(
             "status": ledger_status,
             "is_overdue": is_overdue,
             "last_payment_date": ledger.last_payment_date.isoformat() if ledger.last_payment_date else None,
-            "receipt_number": ledger.payments[0].receipt_number if ledger.payments else None,
-            "transaction_id": ledger.payments[0].transaction_ref if ledger.payments else None,
+            "receipt_number": latest.receipt_number if latest else None,
+            "transaction_id": latest.transaction_ref if latest else None,
         })
 
     # Build Receipts
@@ -264,6 +268,7 @@ async def get_student_fee_ledger(
                 "payment_mode": p.payment_mode,
                 "transaction_reference": p.transaction_ref,
                 "paid_at": p.paid_at.isoformat(),
+                "reversal": reversal_summary(reversed_.get(p.id)),
             })
 
     # Summary
@@ -487,6 +492,8 @@ async def get_fee_receipt_detail(
             detail="Receipt not found or access denied.",
         )
 
+    reversal = (await reversals_for(session, school_id, [payment.id])).get(payment.id)
+
     # School details
     school_profile = await get_school_profile(session, school_id)
 
@@ -523,6 +530,7 @@ async def get_fee_receipt_detail(
             "transaction_reference": payment.transaction_ref,
             "notes": payment.notes,
             "verification_hash": verification_hash,
+            "reversal": reversal_summary(reversal),
         },
         "student": {
             "student_id": sp.id,

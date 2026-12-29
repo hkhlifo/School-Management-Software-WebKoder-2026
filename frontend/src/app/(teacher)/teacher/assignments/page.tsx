@@ -15,6 +15,7 @@ import {
   Layers,
   ChevronRight,
   FileText,
+  Pencil,
   Bookmark,
   TrendingUp,
   AlertTriangle,
@@ -86,6 +87,7 @@ export default function TeacherAssignmentsAndSyllabusPage() {
   const [isPostModalOpen, setIsPostModalOpen] = useState(false);
   const [postingHomework, setPostingHomework] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingHomework, setEditingHomework] = useState<HomeworkItem | null>(null);
 
   const [hwTitle, setHwTitle] = useState("");
   const [hwDesc, setHwDesc] = useState("");
@@ -210,7 +212,22 @@ export default function TeacherAssignmentsAndSyllabusPage() {
     }
   }, [activeTab, activeAllocation, fetchHomework, fetchSyllabus]);
 
-  // Handler: Post Homework
+  const openHomeworkForm = (item: HomeworkItem | null) => {
+    if (!item && !editingHomework) {
+      setIsPostModalOpen(true); // keep a draft that was closed without posting
+      return;
+    }
+    const today = new Date().toISOString().split("T")[0];
+    setEditingHomework(item);
+    setHwTitle(item?.title ?? "");
+    setHwDesc(item?.description ?? "");
+    setHwAssignedDate(item?.assigned_date ?? today);
+    setHwDueDate(item?.due_date ?? today);
+    setHwMaxScore(String(item?.max_score ?? 10));
+    setIsPostModalOpen(true);
+  };
+
+  // Handler: Post or edit homework
   const handlePostHomework = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAllocation) return;
@@ -226,22 +243,32 @@ export default function TeacherAssignmentsAndSyllabusPage() {
 
     try {
       setPostingHomework(true);
-      const res = await fetch("/api/v1/teacher/assignments", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          section_id: activeAllocation.section_id,
-          subject_id: activeAllocation.subject_id,
-          title: hwTitle.trim(),
-          description: hwDesc.trim() || null,
-          assigned_date: hwAssignedDate,
-          due_date: hwDueDate,
-          max_score: parseFloat(hwMaxScore) || 10.0,
-        }),
-      });
+      const details = {
+        title: hwTitle.trim(),
+        description: hwDesc.trim() || null,
+        due_date: hwDueDate,
+        max_score: parseFloat(hwMaxScore) || 10.0,
+      };
+      const res = await fetch(
+        editingHomework ? `/api/v1/teacher/assignments/${editingHomework.id}` : "/api/v1/teacher/assignments",
+        {
+          method: editingHomework ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            editingHomework
+              ? details
+              : {
+                  ...details,
+                  section_id: activeAllocation.section_id,
+                  subject_id: activeAllocation.subject_id,
+                  assigned_date: hwAssignedDate,
+                }
+          ),
+        }
+      );
 
       if (res.ok) {
-        showBanner("success", "Homework assignment successfully published!");
+        showBanner("success", editingHomework ? "Homework updated." : "Homework assignment successfully published!");
         setHwTitle("");
         setHwDesc("");
         setIsPostModalOpen(false);
@@ -490,7 +517,7 @@ export default function TeacherAssignmentsAndSyllabusPage() {
             </div>
             <button
               type="button"
-              onClick={() => setIsPostModalOpen(true)}
+              onClick={() => openHomeworkForm(null)}
               disabled={!activeAllocation}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg shadow-sm hover:bg-indigo-700 disabled:opacity-50 transition"
             >
@@ -506,7 +533,9 @@ export default function TeacherAssignmentsAndSyllabusPage() {
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <div className="flex items-center gap-2">
                     <FileText className="h-5 w-5 text-indigo-600" />
-                    <h3 className="font-bold text-slate-900">Broadcast Homework Assignment</h3>
+                    <h3 className="font-bold text-slate-900">
+                      {editingHomework ? "Edit Homework" : "Broadcast Homework Assignment"}
+                    </h3>
                   </div>
                   <button
                     onClick={() => setIsPostModalOpen(false)}
@@ -552,6 +581,7 @@ export default function TeacherAssignmentsAndSyllabusPage() {
                       <input
                         type="date"
                         required
+                        disabled={editingHomework !== null}
                         value={hwAssignedDate}
                         onChange={(e) => setHwAssignedDate(e.target.value)}
                         className="block w-full rounded-md border-slate-300 text-xs shadow-sm focus:border-indigo-500 focus:ring-indigo-500"
@@ -601,7 +631,7 @@ export default function TeacherAssignmentsAndSyllabusPage() {
                       className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg shadow hover:bg-indigo-700 disabled:opacity-50 transition"
                     >
                       {postingHomework ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-                      Publish Homework
+                      {editingHomework ? "Save Changes" : "Publish Homework"}
                     </button>
                   </div>
                 </form>
@@ -652,18 +682,27 @@ export default function TeacherAssignmentsAndSyllabusPage() {
                         )}
                       </div>
 
-                      <button
-                        onClick={() => handleDeleteHomework(hw.id)}
-                        disabled={deletingId === hw.id}
-                        title="Delete Homework"
-                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
-                      >
-                        {deletingId === hw.id ? (
-                          <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
-                        ) : (
-                          <Trash2 className="h-4 w-4" />
-                        )}
-                      </button>
+                      <div className="flex">
+                        <button
+                          onClick={() => openHomeworkForm(hw)}
+                          title="Edit Homework"
+                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDeleteHomework(hw.id)}
+                          disabled={deletingId === hw.id}
+                          title="Delete Homework"
+                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                        >
+                          {deletingId === hw.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
+                          ) : (
+                            <Trash2 className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
                     </div>
 
                     <h3 className="font-bold text-slate-900 text-base leading-snug">{hw.title}</h3>

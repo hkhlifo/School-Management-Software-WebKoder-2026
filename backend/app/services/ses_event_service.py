@@ -39,6 +39,7 @@ from app.services.email_delivery_provider import DeliveryEvent
 from app.services.notification_outbox_processor import (
     NotificationOutboxProcessor,
     apply_suppression,
+    attempt_address,
     load_targets,
 )
 from app.services.ses_provider import CORRELATION_TAG, SesSettings
@@ -178,7 +179,7 @@ async def _consistency_failure(session, school_id, attempt, event, invitation) -
         return "SENDER_MISMATCH"
     if event.configuration_set and event.configuration_set != row.configuration_set_name:
         return "CONFIGURATION_SET_MISMATCH"
-    if invitation is None or invitation.normalized_email not in event.destinations:
+    if attempt_address(attempt, invitation) not in event.destinations:
         return "DESTINATION_MISMATCH"
     return None
 
@@ -244,7 +245,7 @@ async def apply_event(session: AsyncSession, *, school_id: str, attempt_id: str,
     new_status = None
     if permanent:
         evidence = DeliveryEvent.COMPLAINT if kind == COMPLAINT else DeliveryEvent.BOUNCE
-        if status != Delivery.SUPPRESSED and invitation.normalized_email in affected:
+        if status != Delivery.SUPPRESSED and attempt_address(attempt, invitation) in affected:
             await apply_suppression(session, school_id, "ses", notification, attempt, invitation,
                                     reminder if is_latest else None, evidence, now)
             new_status = Delivery.SUPPRESSED

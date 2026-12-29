@@ -135,6 +135,15 @@ from app.models.email_verification import (
     ReminderStatus,
     SchoolEmailVerificationQuota,
 )
+from app.models.school_communications import (
+    ExamSchedule,
+    ExamSchedulePaper,
+    ExamScheduleStatus,
+    FeePaymentReversal,
+    ResultPublication,
+    ResultPublicationStatus,
+    ReversalKind,
+)
 
 __all__ = [
     "Base",

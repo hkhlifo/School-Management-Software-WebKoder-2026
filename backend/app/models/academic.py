@@ -84,6 +84,7 @@ class AcademicYear(Base, SchoolTenantAliasMixin):
     __table_args__ = (
         UniqueConstraint("school_id", "code", name="uq_academic_years_school_code"),
         UniqueConstraint("school_id", "name", name="uq_academic_years_school_name"),
+        UniqueConstraint("school_id", "id", name="uq_academic_years_school_id_id"),
         CheckConstraint("start_date < end_date", name="ck_academic_year_dates"),
         Index(
             "uq_one_active_academic_year_per_school",
@@ -253,6 +254,7 @@ class Class(Base, SchoolTenantAliasMixin):
     __tablename__ = "classes"
     __table_args__ = (
         Index("uq_classes_school_lower_name", "school_id", "name", unique=True),
+        UniqueConstraint("school_id", "id", name="uq_classes_school_id_id"),
     )
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True, default=generate_class_id)
@@ -368,6 +370,7 @@ class Section(Base, SchoolTenantAliasMixin):
     __tablename__ = "sections"
     __table_args__ = (
         CheckConstraint("capacity > 0", name="ck_sections_capacity"),
+        UniqueConstraint("school_id", "id", name="uq_sections_school_id_id"),
         Index("idx_sections_tenant_year_class", "school_id", "academic_year_id", "class_id"),
     )
 

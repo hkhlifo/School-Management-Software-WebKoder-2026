@@ -13,7 +13,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, generate_id
@@ -146,6 +148,10 @@ class Homework(Base, SchoolTenantAliasMixin):
         default=datetime.utcnow,
         onupdate=datetime.utcnow,
         nullable=False,
+    )
+    # Raised when a change matters to parents. Emails carry the revision they describe.
+    notification_revision: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), nullable=False
     )
 
     @property
@@ -424,6 +430,7 @@ class Notice(Base, SchoolTenantAliasMixin):
     __tablename__ = "school_notices"
     __table_args__ = (
         Index("idx_notice_school_target", "school_id", "target_audience"),
+        UniqueConstraint("school_id", "request_key", name="uq_school_notices_request_key"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=generate_ntc_id)
@@ -437,7 +444,18 @@ class Notice(Base, SchoolTenantAliasMixin):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     target_audience: Mapped[str] = mapped_column(String(30), default=NoticeTarget.ALL.value, nullable=False)
     is_published: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # A future time schedules the notice; readers must also check published_at <= now.
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(50), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    # Empty scope lists mean the whole school.
+    class_ids: Mapped[Optional[List[str]]] = mapped_column(JSONB, nullable=True)
+    section_ids: Mapped[Optional[List[str]]] = mapped_column(JSONB, nullable=True)
+    send_email: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Supplied by the client so a repeated submit creates one announcement.
+    request_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

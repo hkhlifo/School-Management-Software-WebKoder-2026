@@ -13,6 +13,7 @@ import {
   School,
   Loader2,
   ListChecks,
+  Mail,
   MessageSquare,
   ShieldCheck,
   Users,
@@ -29,6 +30,7 @@ const NAV_ITEMS = [
   { label: "Results", href: "/parent/results", icon: Award },
   { label: "Fee Invoices", href: "/parent/fees", icon: CreditCard },
   { label: "Communications", href: "/parent/communications", icon: MessageSquare },
+  { label: "Email Preferences", href: "/parent/preferences", icon: Mail },
 ];
 
 export default function ParentLayout({ children }: { children: React.ReactNode }) {
@@ -197,7 +199,8 @@ export default function ParentLayout({ children }: { children: React.ReactNode }
               <span className="text-sm font-medium">Resolving multi-ward context...</span>
             </div>
           ) : (
-            children
+            // Pages read the chosen child when they open, so open the page again after a switch.
+            <React.Fragment key={context?.active_ward_id}>{children}</React.Fragment>
           )}
         </main>
       </div>

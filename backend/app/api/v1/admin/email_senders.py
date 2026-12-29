@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import require_roles
 from app.db.session import get_db_session
+from app.services.audit import record_audit_log
 from app.services.ses_provider import SesSettings, SesUnavailableError, build_admin_clients, load_ses_settings
 from app.services.ses_sender_service import (
     DnsTxtResolver,
@@ -32,6 +33,18 @@ class RegisterSenderRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=150)
     from_email: EmailStr
     reply_to_email: EmailStr | None = None
+
+
+class RegisterManagedSenderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(min_length=1, max_length=150)
+    local_part: str = Field(min_length=1, max_length=40)
+
+
+class ManagedOptionResponse(BaseModel):
+    domain: str | None
+    reply_to: str | None
 
 
 class DnsRecordResponse(BaseModel):
@@ -56,6 +69,7 @@ class SenderResponse(BaseModel):
     associated: bool
     readiness_checked_at: datetime | None
     dns_records: list[DnsRecordResponse]
+    managed: bool = False
 
 
 @lru_cache(maxsize=4)
@@ -91,6 +105,7 @@ async def _run(
     provisioner: SesProvisioner | None,
     resolver: DnsTxtResolver,
     operation,
+    action: str | None = None,
 ):
     school = ctx.get("school_id")
     if not ctx.get("user_id") or not school or session.info.get("tenant_school_id") != school:
@@ -101,6 +116,11 @@ async def _run(
     )
     try:
         result = await operation(service)
+        if action:
+            await record_audit_log(
+                session, ctx["user_id"], action, "SCHOOL_SENDER", result.id, school_id=school,
+                details={"from_email": result.from_email, "status": result.status, "is_default": result.is_default},
+            )
         await session.commit()
     except SenderError as exc:
         await session.rollback()
@@ -133,7 +153,30 @@ async def register_sender(
     async def operation(service: SenderService):
         return _response(await service.register(body.display_name, body.from_email, body.reply_to_email))
 
+    return await _run(response, ctx, session, provisioner, resolver, operation, "REGISTER_EMAIL_SENDER")
+
+
+@router.get("/managed", response_model=ManagedOptionResponse)
+async def get_managed_option(
+    response: Response, ctx: Admin, session: Session, provisioner: Provisioner, resolver: Resolver
+):
+    """The WebKoder address this school can use when it has no domain of its own."""
+    async def operation(service: SenderService):
+        domain, reply_to = await service.managed_option()
+        return ManagedOptionResponse(domain=domain, reply_to=reply_to)
+
     return await _run(response, ctx, session, provisioner, resolver, operation)
+
+
+@router.post("/managed", response_model=SenderResponse, status_code=201)
+async def register_managed_sender(
+    body: RegisterManagedSenderRequest, response: Response, ctx: Admin, session: Session,
+    provisioner: Provisioner, resolver: Resolver,
+):
+    async def operation(service: SenderService):
+        return _response(await service.register_managed(body.display_name, body.local_part))
+
+    return await _run(response, ctx, session, provisioner, resolver, operation, "REGISTER_MANAGED_EMAIL_SENDER")
 
 
 @router.post("/{sender_id}/sync", response_model=SenderResponse)
@@ -153,7 +196,7 @@ async def set_default_sender(
     async def operation(service: SenderService):
         return _response(await service.set_default(sender_id))
 
-    return await _run(response, ctx, session, provisioner, resolver, operation)
+    return await _run(response, ctx, session, provisioner, resolver, operation, "SET_DEFAULT_EMAIL_SENDER")
 
 
 @router.post("/{sender_id}/revoke", response_model=SenderResponse)
@@ -163,4 +206,4 @@ async def revoke_sender(
     async def operation(service: SenderService):
         return _response(await service.revoke(sender_id))
 
-    return await _run(response, ctx, session, provisioner, resolver, operation)
+    return await _run(response, ctx, session, provisioner, resolver, operation, "REVOKE_EMAIL_SENDER")

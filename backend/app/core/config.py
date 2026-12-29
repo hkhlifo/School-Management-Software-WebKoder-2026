@@ -321,3 +321,7 @@ EMAIL_VERIFICATION_RESEND_COOLDOWN_SECONDS: int = _parse_int_env(
 EMAIL_VERIFICATION_BULK_BATCH_SIZE: int = _parse_int_env(
     "EMAIL_VERIFICATION_BULK_BATCH_SIZE", 100
 )
+# Most real emails one school may send in 24 hours. A school can lower it for itself, not raise it.
+SES_SCHOOL_DAILY_LIMIT: int = _parse_int_env("SES_SCHOOL_DAILY_LIMIT", 2000)
+# Optional WebKoder domain for schools without their own. Each school sends from <slug>.<this domain>.
+SES_MANAGED_DOMAIN: str = os.getenv("SES_MANAGED_DOMAIN", "").strip().lower().strip(".")

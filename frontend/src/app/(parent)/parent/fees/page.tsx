@@ -30,9 +30,15 @@ interface FeeLedgerSummary {
   overdue_amount: number;
 }
 
+interface Reversal {
+  kind: "REFUND" | "REVERSAL";
+  reversed_at: string;
+}
+
 interface LedgerReceipt {
   receipt_id: string;
   receipt_number: string;
+  reversal: Reversal | null;
 }
 
 interface LedgerInstallment {
@@ -106,6 +112,7 @@ interface ReceiptDetails {
     amount_paid: number;
     payment_mode: string;
     verification_hash: string;
+    reversal: Reversal | null;
   };
   student: {
     admission_number: string;
@@ -693,6 +700,9 @@ export default function ParentFeesPage() {
                     >
                       <Receipt className="w-3 h-3 text-emerald-600" />
                       Receipt {receipt.receipt_number}
+                      {receipt.reversal && (
+                        <span className="text-amber-700">({receipt.reversal.kind === "REFUND" ? "refunded" : "reversed"})</span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -843,6 +853,13 @@ export default function ParentFeesPage() {
                 )}
               </div>
 
+              {viewingReceipt.receipt.reversal && (
+                <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs font-semibold text-amber-900">
+                  This payment was {viewingReceipt.receipt.reversal.kind === "REFUND" ? "refunded" : "reversed"} on{" "}
+                  {viewingReceipt.receipt.reversal.reversed_at.slice(0, 10)}. This receipt is no longer valid.
+                </p>
+              )}
+
               <div className="grid grid-cols-2 gap-4 text-xs">
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Receipt Number</span>
@@ -895,7 +912,7 @@ export default function ParentFeesPage() {
                     <tr>
                       <td className="py-2 px-3">Net Settled</td>
                       <td className="py-2 px-3 text-right text-emerald-600 text-sm">
-                        ₹{viewingReceipt.receipt.amount_paid.toFixed(2)}
+                        ₹{(viewingReceipt.receipt.reversal ? 0 : viewingReceipt.receipt.amount_paid).toFixed(2)}
                       </td>
                     </tr>
                   </tfoot>

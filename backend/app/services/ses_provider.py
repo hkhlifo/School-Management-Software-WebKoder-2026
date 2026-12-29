@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from email.utils import formataddr
 import re
+import time
 from typing import Any
 
 import boto3
@@ -177,6 +178,20 @@ class SesEmailDeliveryProvider:
         self.settings = settings
         self._client = client if client is not None else build_send_client(settings)
         self._slots = asyncio.Semaphore(settings.max_concurrency)
+        self._gap = 0.0  # seconds between two submissions
+        self._next = 0.0
+        self._pace = asyncio.Lock()
+
+    def set_send_rate(self, per_second: float) -> None:
+        """Space submissions to stay under the account's SES send rate."""
+        self._gap = 1 / per_second if per_second > 0 else 0.0
+
+    async def _wait_turn(self) -> None:
+        async with self._pace:
+            wait = self._next - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._next = time.monotonic() + self._gap
 
     def build_request(self, message: EmailSubmission) -> dict[str, Any]:
         content: dict[str, Any] = {
@@ -217,6 +232,7 @@ class SesEmailDeliveryProvider:
             return SubmissionResult(SubmissionStatus.PERMANENT_FAILURE)
         request = self.build_request(message)
         async with self._slots:
+            await self._wait_turn()
             try:
                 response = await asyncio.to_thread(self._client.send_email, **request)
             except Exception as exc:  # noqa: BLE001 - every failure is classified, none re-sent

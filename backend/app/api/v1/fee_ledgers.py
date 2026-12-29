@@ -7,13 +7,16 @@ from app.db.session import get_db_session
 from app.middleware.tenant import get_current_school_id, get_current_user_id
 from app.schemas.fee_ledger import (
     CronRunResponse,
+    FeeDueDateConfirm,
     FeeLedgerCreate,
     FeeLedgerResponse,
     FeePaymentCreate,
     FeePaymentResponse,
+    FeePaymentReverse,
     FeeReminderLogResponse,
 )
 from app.services.fee_ledger_service import FeeLedgerService
+from app.services.fee_payment_reversal import reverse_payment
 from app.services.school_branding import get_school_profile
 
 router = APIRouter(
@@ -73,6 +76,44 @@ async def create_or_initialize_ledger(
         actor_user_id=actor_id,
     )
     return {"success": True, "ledger_id": ledger.id, "total_amount": float(ledger.total_amount)}
+
+
+@router.post("/fee-ledgers/due-date")
+async def confirm_fee_due_date(
+    data: FeeDueDateConfirm,
+    tenant_id: str = Depends(require_tenant_id),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Set the real due date for a class or a year. Fee reminder emails need it."""
+    result = await FeeLedgerService.confirm_due_date(session, tenant_id, data, get_current_user_id())
+    await session.commit()
+    return {"success": True, **result}
+
+
+@router.post(
+    "/fee-payments/{payment_id}/reverse",
+    dependencies=[Depends(require_roles(["admin", "super_admin", "principal"]))],
+)
+async def reverse_fee_payment(
+    payment_id: str,
+    data: FeePaymentReverse,
+    tenant_id: str = Depends(require_tenant_id),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Record a full refund or reversal. The receipt stays on record and is marked."""
+    payment, reversal = await reverse_payment(
+        session, tenant_id, payment_id, kind=data.kind, reason=data.reason.strip(),
+        reference=(data.reference or "").strip() or None, actor_id=get_current_user_id(),
+    )
+    ledger = await FeeLedgerService.get_ledger_by_id(session, tenant_id, payment.ledger_id)
+    await session.commit()
+    return {
+        "success": True,
+        "receipt_number": payment.receipt_number,
+        "kind": reversal.kind,
+        "reversed_at": reversal.reversed_at.isoformat(),
+        "ledger": ledger,
+    }
 
 
 @router.post("/fee-ledgers/{ledger_id}/payments")

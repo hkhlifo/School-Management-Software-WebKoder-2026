@@ -74,3 +74,29 @@ async def get_register_records(
     if len(by_student) != len(rows):
         raise HTTPException(409, "Duplicate daily records must be resolved before changing this register.")
     return by_student
+
+
+async def finalized_register(
+    session: AsyncSession, school: str, register_id: str, student: str, status: str,
+) -> AttendanceSession | None:
+    """The finalized daily register, only while it still records this status for the student."""
+    register = await session.scalar(select(AttendanceSession).where(
+        AttendanceSession.school_id == school,
+        AttendanceSession.id == register_id,
+        AttendanceSession.session_mode == "DAILY",
+        AttendanceSession.status == "FINALIZED",
+    ))
+    if register is None:
+        return None
+    try:
+        records = await get_register_records(
+            session, register, date.fromisoformat(register.attendance_date), {student},
+        )
+    except ValueError:
+        return None
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        return None
+    record = records.get(student)
+    return register if record and record.status == status else None

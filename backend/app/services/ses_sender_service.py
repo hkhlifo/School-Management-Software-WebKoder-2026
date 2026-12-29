@@ -19,12 +19,15 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import config
 from app.models.notifications import (
     SchoolSenderIdentity,
     SchoolSesBinding,
     SchoolSesIdentity,
     SenderVerificationStatus as Status,
 )
+from app.services.notification_recipient_resolver import validate_email_address
+from app.services.school_branding import get_school_profile
 from app.services.ses_provider import SesSettings, SesUnavailableError
 
 EMAIL = "EMAIL"
@@ -33,6 +36,8 @@ OWNERSHIP_VALUE_PREFIX = "webkoder-ses-verification="
 READY_TENANT_STATUSES = {"ENABLED", "REINSTATED"}
 _DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _UNSAFE_DISPLAY = re.compile(r'[<>"\\\x00-\x1f\x7f]')
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LOCAL_PART = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,38}[a-z0-9])?")
 PUBLIC_MAILBOX_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "yahoo.in", "ymail.com",
     "rocketmail.com", "outlook.com", "outlook.in", "hotmail.com", "hotmail.co.in", "live.com",
@@ -132,6 +137,7 @@ class SenderView:
     associated: bool
     readiness_checked_at: datetime | None
     dns_records: list[DnsRecord]
+    managed: bool = False  # on a WebKoder subdomain, so WebKoder publishes the DNS records
 
 
 def _utcnow() -> datetime:
@@ -255,6 +261,11 @@ def _domain_of(address: str) -> str:
     return address.rsplit("@", 1)[-1]
 
 
+def is_managed_domain(domain: str | None) -> bool:
+    root = config.SES_MANAGED_DOMAIN
+    return bool(root and domain) and (domain == root or domain.endswith(f".{root}"))
+
+
 class SenderService:
     def __init__(
         self,
@@ -339,12 +350,15 @@ class SenderService:
             associated=bool(identity and identity.associated_at),
             readiness_checked_at=identity.readiness_checked_at if identity else None,
             dns_records=dns_records(identity) if identity and identity.revoked_at is None else [],
+            managed=is_managed_domain(sender.domain),
         )
 
     # ------------------------------------------------------------------ register
 
     @staticmethod
-    def _validate(display_name: str, from_email: str, reply_to: str | None) -> tuple[str, str, str | None, str]:
+    def _validate(
+        display_name: str, from_email: str, reply_to: str | None, *, managed: bool = False,
+    ) -> tuple[str, str, str | None, str]:
         name = (display_name or "").strip()
         if not 1 <= len(name) <= 150 or _UNSAFE_DISPLAY.search(name):
             raise SenderInvalid("Display name must be 1 to 150 characters without quotes, angle brackets or control characters.")
@@ -356,6 +370,8 @@ class SenderService:
             raise SenderInvalid(
                 "Public mailbox domains cannot send school email. Use a domain the school controls."
             )
+        if is_managed_domain(domain) and not managed:
+            raise SenderInvalid("This domain belongs to WebKoder. Use the WebKoder address option instead.")
         reply = (reply_to or "").strip().lower() or None
         if reply is not None:
             reply_domain = _domain_of(reply)
@@ -364,7 +380,32 @@ class SenderService:
         return name, address, reply, domain
 
     async def register(self, display_name: str, from_email: str, reply_to: str | None = None) -> SenderView:
-        name, address, reply, domain = self._validate(display_name, from_email, reply_to)
+        return await self._claim(*self._validate(display_name, from_email, reply_to))
+
+    async def managed_option(self) -> tuple[str | None, str | None]:
+        """The school's own WebKoder subdomain and its Reply-To. The domain is None when not offered.
+
+        Replies go only to the contact address on the school's profile, never to a typed one.
+        """
+        if not config.SES_MANAGED_DOMAIN:
+            return None, None
+        profile = await get_school_profile(self.session, self.school_id)
+        label = str(profile["slug"] or "").lower()
+        reply, _ = validate_email_address(profile["contact_email"])
+        return f"{label}.{config.SES_MANAGED_DOMAIN}" if _DNS_LABEL.fullmatch(label) else None, reply
+
+    async def register_managed(self, display_name: str, local_part: str) -> SenderView:
+        """Register an address on that subdomain. The same DNS ownership and DKIM checks apply."""
+        domain, reply = await self.managed_option()
+        if domain is None:
+            raise SenderConflict("WebKoder addresses are not available for this school.")
+        local = (local_part or "").strip().lower()
+        if not _LOCAL_PART.fullmatch(local) or ".." in local:
+            raise SenderInvalid("Before the @ sign use 1 to 40 letters, numbers, dots or hyphens.")
+        name, address, _, domain = self._validate(display_name, f"{local}@{domain}", None, managed=True)
+        return await self._claim(name, address, reply, domain)
+
+    async def _claim(self, name: str, address: str, reply: str | None, domain: str) -> SenderView:
         self.provisioner  # fail before any claim when provisioning is not configured
 
         await self.session.execute(text("SELECT pg_advisory_xact_lock(hashtext('school_ses_identity_claims'))"))

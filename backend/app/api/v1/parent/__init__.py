@@ -12,6 +12,7 @@ from app.api.v1.parent.communications import router as communications_router
 from app.api.v1.parent.fees import router as fees_router
 from app.api.v1.parent.profile import router as profile_router
 from app.api.v1.parent.push_devices import router as push_devices_router
+from app.api.v1.parent.preferences import router as preferences_router
 from app.api.v1.parent.legacy import router as legacy_router
 from app.api.v1.parent.deps import require_parent, require_parent_of_student
 
@@ -29,6 +30,7 @@ router.include_router(communications_router)
 router.include_router(fees_router)
 router.include_router(profile_router)
 router.include_router(push_devices_router)
+router.include_router(preferences_router)
 router.include_router(legacy_router)
 
 __all__ = ["router", "require_parent", "require_parent_of_student"]

@@ -21,6 +21,7 @@ from app.models.portal_extensions import (
     generate_sll_id,
 )
 from app.models.principal import SubjectTeacherAssignment
+from app.services.school_emails import cancel_queued, homework_snapshot, queue_fanout, queue_homework
 
 router = APIRouter(tags=["Teacher Assignments & Syllabus"])
 
@@ -109,6 +110,13 @@ class HomeworkCreatePayload(BaseModel):
     assigned_date: Optional[date] = None
     due_date: date
     max_score: Optional[float] = 10.0
+
+
+class HomeworkUpdatePayload(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: Optional[str] = None
+    due_date: date
+    max_score: float = Field(default=10.0, gt=0, le=999)
 
 
 # -----------------------------------------------------------------------------
@@ -543,6 +551,8 @@ async def create_teacher_assignment(
         status="ACTIVE",
     )
     session.add(hw)
+    await session.flush()
+    await queue_homework(session, hw, "HOMEWORK_ASSIGNED", teacher_id)
 
     # 4. Audit Log
     audit_entry = AuditLog(
@@ -582,6 +592,72 @@ async def create_teacher_assignment(
     }
 
 
+@router.put("/assignments/{assignment_id}")
+async def update_teacher_assignment(
+    assignment_id: str,
+    payload: HomeworkUpdatePayload,
+    session: AsyncSession = Depends(get_db_session),
+    teacher: Dict[str, Any] = Depends(require_teacher),
+):
+    """
+    Changes a homework assignment owned by the teacher. Parents hear about a new title,
+    due date or instructions once, however many quick edits the teacher makes.
+    """
+    school_id = teacher.get("school_id") or get_current_school_id() or "sch-main"
+    teacher_id = teacher["user_id"]
+
+    hw = await session.scalar(
+        select(Homework).where(Homework.id == assignment_id, Homework.school_id == school_id).with_for_update()
+    )
+    if not hw:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Homework assignment '{assignment_id}' not found.",
+        )
+    if hw.teacher_id != teacher_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: You can only change your own homework assignments.",
+        )
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title cannot be empty.")
+    if hw.assigned_date and payload.due_date < hw.assigned_date:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Due date cannot be earlier than assigned date",
+        )
+
+    before = {"title": hw.title, "description": hw.description, "due_date": hw.due_date.isoformat()}
+    hw.title = title
+    hw.description = (payload.description or "").strip() or None
+    hw.due_date = payload.due_date
+    hw.max_marks = payload.max_score
+    after = {"title": hw.title, "description": hw.description, "due_date": hw.due_date.isoformat()}
+    if before != after:
+        hw.notification_revision += 1
+        await session.flush()
+        await cancel_queued(session, school_id, "homework", hw.id)
+        await queue_homework(session, hw, "HOMEWORK_UPDATED", teacher_id)
+
+    session.add(AuditLog(
+        id=generate_id("aud"),
+        school_id=school_id,
+        actor_user_id=teacher_id,
+        action="TEACHER_UPDATED_HOMEWORK",
+        target_type="homework_assignment",
+        target_id=hw.id,
+        details=json.dumps({"before": before, "after": after, "max_score": float(hw.max_marks)}),
+    ))
+    await session.commit()
+
+    return {
+        "status": "success",
+        "message": "Homework assignment updated successfully.",
+        "data": {"id": hw.id, **after, "max_score": float(hw.max_marks), "is_past_due": hw.due_date < date.today()},
+    }
+
+
 @router.delete("/assignments/{assignment_id}")
 async def delete_teacher_assignment(
     assignment_id: str,
@@ -610,8 +686,17 @@ async def delete_teacher_assignment(
 
     target_sec_id = hw.section_id
     hw_title = hw.title
+    revision = str(hw.notification_revision)
+    snapshot = await homework_snapshot(session, hw)
 
     await session.delete(hw)
+    await session.flush()
+    await cancel_queued(session, school_id, "homework", assignment_id)
+    # Only families who already heard about this homework hear that it was cancelled.
+    await queue_fanout(
+        session, school_id, "HOMEWORK_CANCELLED", assignment_id,
+        revision=revision, actor_id=teacher_id, only_earlier=True, snapshot=snapshot,
+    )
 
     # Audit Log
     audit_entry = AuditLog(

@@ -15,6 +15,7 @@ import {
   BookOpen,
   FileText,
   Menu,
+  MessagesSquare,
   X,
   ChevronRight,
   KeyRound,
@@ -40,6 +41,7 @@ const PRINCIPAL_NAV_ITEMS: NavItem[] = [
   { label: "Leaves", href: "/principal/leaves", icon: FileText },
   { label: "Performance", href: "/principal/performance", icon: BarChart3 },
   { label: "Attendance", href: "/principal/attendance", icon: Clock },
+  { label: "Communication", href: "/principal/communications", icon: MessagesSquare },
 ];
 
 export default function PrincipalLayout({

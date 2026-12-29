@@ -34,6 +34,7 @@ from app.services.payment_confirmation_notifications import PaymentConfirmation,
 from app.services.school_branding import get_school_profile
 from app.schemas.fee_ledger import PaymentAmount
 from app.services.fee_payment_posting import post_locked_payment
+from app.services.fee_payment_reversal import reversal_summary, reversals_for
 
 router = APIRouter(prefix="/fees", tags=["Parent Ward Fee Ledger & Payments"])
 
@@ -440,6 +441,7 @@ async def get_parent_fee_ledger(
 
     receipts: List[Dict[str, Any]] = []
     if ledger.payments:
+        reversed_ = await reversals_for(session, school_id, [p.id for p in ledger.payments])
         for p in ledger.payments:
             receipts.append(
                 {
@@ -449,6 +451,7 @@ async def get_parent_fee_ledger(
                     "payment_mode": p.payment_mode,
                     "transaction_reference": p.transaction_ref,
                     "paid_at": p.paid_at.isoformat(),
+                    "reversal": reversal_summary(reversed_.get(p.id)),
                 }
             )
 
@@ -850,9 +853,11 @@ async def get_parent_fee_receipt_detail(
     verification_hash = hashlib.sha256(hash_payload.encode()).hexdigest()[:24].upper()
 
     amt_paid = float(payment.amount)
-    # Section 80C Tuition Fee breakdown
-    tuition_component = round(amt_paid * 0.75, 2)
-    other_component = round(amt_paid - tuition_component, 2)
+    reversal = (await reversals_for(session, school_id, [payment.id])).get(payment.id)
+    # Section 80C Tuition Fee breakdown. Money that was returned cannot be claimed.
+    kept = 0.0 if reversal else amt_paid
+    tuition_component = round(kept * 0.75, 2)
+    other_component = round(kept - tuition_component, 2)
 
     return {
         "status": "success",
@@ -880,6 +885,7 @@ async def get_parent_fee_receipt_detail(
             "transaction_reference": payment.transaction_ref,
             "notes": payment.notes,
             "verification_hash": verification_hash,
+            "reversal": reversal_summary(reversal),
         },
         "student": {
             "student_id": str(sp.id) if sp else payment.student_id,
@@ -895,7 +901,7 @@ async def get_parent_fee_receipt_detail(
             "relationship": "Guardian",
         },
         "section_80c_tax_breakdown": {
-            "is_80c_eligible": True,
+            "is_80c_eligible": reversal is None,
             "eligible_tuition_fee": tuition_component,
             "non_tuition_fee": other_component,
             "tax_year": ay_name,
