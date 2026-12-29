@@ -199,7 +199,8 @@ export default function ParentLayout({ children }: { children: React.ReactNode }
               <span className="text-sm font-medium">Resolving multi-ward context...</span>
             </div>
           ) : (
-            children
+            // Pages read the chosen child when they open, so open the page again after a switch.
+            <React.Fragment key={context?.active_ward_id}>{children}</React.Fragment>
           )}
         </main>
       </div>

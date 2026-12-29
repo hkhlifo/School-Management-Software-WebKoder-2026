@@ -174,6 +174,7 @@ Run on a disposable PostgreSQL 17 with a fake SES client. No email was sent.
 - The TypeScript type check passed, and the API paths used by the new screens exist.
 - Screens in headless Chrome, with a demo school and all five roles: every tab of School communication, the due date, single-student fee and refund forms, homework edit and post, parent preferences, and refunded receipts for parent and student. The tabs and preferences also fit a phone screen. Emails went to a fake SES client.
 - The browser check found one bug: saving an edited exam schedule always failed. It is fixed and was checked again.
+- It also found an older one: after a parent switched to another child, the open page kept the first child's data until it was reloaded. Fixed in `frontend/src/app/(parent)/parent/layout.tsx`, and checked in the browser on all eight child pages with Next.js 16.4.6.
 - Frontend build: `next build` passes on Next.js 16.4.6, and the built app starts. On 16.4.4 it stopped with an error because of 7 moderate security advisories. The browser check ran on 16.4.4, before the upgrade.
 - Not tested: the worker with per-school logins (02E), registering a WebKoder-managed address (only the form and its refusal while SES is off), the systemd unit, and real AWS or DNS.
 
@@ -204,7 +205,6 @@ Run on a disposable PostgreSQL 17 with a fake SES client. No email was sent.
 - The parent fee API still returns a Section 80C figure that is a fixed 75% of any payment. The parent page no longer shows it.
 - A new database cannot be built from the migrations alone. Migration 001 needs existing tables, and none creates `cashier_sessions` or `pos_cash_transactions`.
 - `backend/app/services/admission_number.py` leaves out `effective_from`. It fails only for a school with no number format, on a database where that column has no default.
-- When a parent switches to another child, the header changes but the open page keeps the first child's data until it is reloaded.
 
 ## Production activation steps
 
