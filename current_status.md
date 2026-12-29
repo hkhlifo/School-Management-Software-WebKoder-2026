@@ -6,7 +6,7 @@ Last updated: 29 December 2026. Update this file at the end of each work session
 
 - Branch `main` tracks `origin` (`hkhlifo/School-Management-Software-WebKoder-2026`). `upstream` is `webkoder2026-del/school-management-sofftware` and is public.
 - Component 03 and the fixes after it are merged. `main`, `origin/main` and `upstream/main` are all at `5523586`. The fixes are listed under "Changes after `8f2ec31`".
-- Current work: Phase 2 (school communication emails) and Phase 3 (production preparation) are on `feature/next-work`, which starts at `5523586`. It is committed there, but the branch is not on any remote.
+- Current work: Phase 2 (school communication emails) and Phase 3 (production preparation) are on `feature/next-work`, which starts at `5523586`. It is pushed to `origin`, with a pull request to `main` in `upstream`.
 - Work on feature branches and commit after each major change, but only with explicit approval.
 - No CI/CD workflows exist. `backend/scripts/start_prod.sh` runs the migrations, the bootstrap and Uvicorn. `backend/scripts/start_ses_worker.sh` runs the SES worker.
 
@@ -210,7 +210,7 @@ Run on a disposable PostgreSQL 17 with a fake SES client. No email was sent.
 
 The exact commands are in the [operations runbook](docs/notifications/email-operations-runbook.md).
 
-1. Push `feature/next-work` and merge it, with approval.
+1. Review and merge the pull request from `feature/next-work`, with approval.
 2. AWS account owner: read AWS's reply, complete the [draft request](docs/notifications/ses-production-access-response.md) and send it. Confirm `ProductionAccessEnabled` is true.
 3. Domain owner: fix the DMARC record.
 4. Database owner: provide the target `DATABASE_URL` and `MIGRATION_DATABASE_URL` through the deployment secret store. Back up, then run `python -m app.cli.migration_preflight` until it passes.
