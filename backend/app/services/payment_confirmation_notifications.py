@@ -1,4 +1,4 @@
-"""Transactional payment confirmations for eligible guardian accounts."""
+"""Transactional in-app payment confirmations and queued receipt emails for eligible guardians."""
 
 from datetime import datetime, timezone
 from typing_extensions import TypedDict
@@ -12,8 +12,10 @@ from app.models.notifications import (
     Notification, NotificationChannel, NotificationLifecycleStatus, NotificationOutbox,
     OutboxStatus, generate_ntf_id,
 )
+from app.models.school_communications import FeePaymentReversal
 from app.services.notification_recipient_resolver import NotificationRecipientResolver
 from app.services.push_notifications import enqueue_push_simulations
+from app.services.school_emails import EVENT_MAX_AGE, email_ready, queue_student_emails
 
 PAYMENT_CONFIRMATION = "PAYMENT_CONFIRMATION"
 
@@ -64,6 +66,7 @@ async def process_payment_confirmations(
     ).order_by(outbox.available_at, outbox.id).limit(limit).with_for_update(skip_locked=True))).all()
 
     now = datetime.now(timezone.utc)
+    emails = bool(events) and await email_ready(session, school, PAYMENT_CONFIRMATION)
     for event in events:
         payment = None
         if event.aggregate_type == "fee_payment" and event.payload_json == {"schema_version": 1}:
@@ -73,10 +76,20 @@ async def process_payment_confirmations(
                 & (StudentFeeLedger.student_id == FeePayment.student_id),
             ).where(FeePayment.id == event.aggregate_id, FeePayment.tenant_id == school))
 
-        if payment is None:
+        reversed_at = await session.scalar(select(FeePaymentReversal.reversed_at).where(
+            FeePaymentReversal.school_id == school, FeePaymentReversal.payment_id == payment.id,
+        )) if payment else None
+
+        if payment is None or reversed_at is not None:
             event.status = OutboxStatus.CANCELLED.value
-            event.last_error_code = "PAYMENT_NOT_AVAILABLE"
+            event.last_error_code = "PAYMENT_REVERSED" if payment else "PAYMENT_NOT_AVAILABLE"
         else:
+            emailed = 0
+            if emails and now - event.available_at <= EVENT_MAX_AGE:
+                emailed = await queue_student_emails(
+                    session, school, "PAYMENT_RECEIPT", payment.id, payment.student_id,
+                    actor_id=event.created_by_user_id,
+                )
             accounts = await _guardian_accounts(session, school, payment.student_id)
             if accounts:
                 inserted = await session.execute(insert(Notification).values([
@@ -99,6 +112,7 @@ async def process_payment_confirmations(
                 ]).on_conflict_do_nothing(index_elements=["school_id", "idempotency_key"]).returning(Notification.id))
                 if push_enabled:
                     await enqueue_push_simulations(session, school, inserted.scalars().all())
+            if accounts or emailed:
                 event.status = OutboxStatus.PROCESSED.value
             else:
                 event.status = OutboxStatus.CANCELLED.value

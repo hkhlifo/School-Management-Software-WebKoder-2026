@@ -1,0 +1,29 @@
+# systemd unit for the SES worker. Setup steps: docs/notifications/email-operations-runbook.md
+[Unit]
+Description=WebKoder SES email worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=webkoder
+WorkingDirectory=/opt/webkoder/backend
+# Root-owned, mode 0600. Never put MIGRATION_DATABASE_URL in it.
+EnvironmentFile=/etc/webkoder/ses-worker.env
+Environment=SES_WORKER_HEARTBEAT_FILE=/run/webkoder-ses/heartbeat
+Environment=PATH=/opt/webkoder/backend/.venv/bin:/usr/bin:/bin
+RuntimeDirectory=webkoder-ses
+ExecStart=/bin/bash /opt/webkoder/backend/scripts/start_ses_worker.sh
+# SIGTERM lets the current email finish. Anything cut off is recovered from its 60-second lease.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=always
+RestartSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

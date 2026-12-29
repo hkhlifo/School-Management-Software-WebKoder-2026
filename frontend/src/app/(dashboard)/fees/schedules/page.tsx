@@ -26,6 +26,7 @@ import {
   ChevronDown,
   ShieldCheck,
 } from "lucide-react";
+import { DueDatePanel, LedgerFeeForm, ReversePayment } from "@/components/fees/LedgerCorrections";
 import { parseApiResponse } from "@/lib/api";
 
 export interface FeePayment {
@@ -38,6 +39,7 @@ export interface FeePayment {
   transaction_ref?: string;
   paid_at: string;
   notes?: string;
+  reversal_kind?: "REFUND" | "REVERSAL" | null;
 }
 
 export interface FeeLedger {
@@ -58,6 +60,7 @@ export interface FeeLedger {
   balance_amount: number | string;
   status: "UNPAID" | "PARTIALLY_PAID" | "PAID";
   due_date: string;
+  due_date_confirmed: boolean;
   last_payment_date?: string;
   created_at: string;
   updated_at: string;
@@ -360,6 +363,16 @@ export default function FeeSchedulesPage() {
     }
   };
 
+  const reportChange = {
+    onDone: (text: string) => {
+      setError(null);
+      setSuccessMsg(text);
+      void fetchLedgers();
+    },
+    onError: (text: string) => setError(text),
+  };
+  const ledgerYears = [...new Map(ledgers.map((l) => [l.academic_year_id, l.academic_year_name]))].map(([id, name]) => ({ id, name }));
+
   // Computed Totals
   const totalInvoiced = ledgers.reduce((acc, l) => acc + Number(l.total_amount || 0), 0);
   const totalCollected = ledgers.reduce((acc, l) => acc + Number(l.paid_amount || 0), 0);
@@ -471,6 +484,13 @@ export default function FeeSchedulesPage() {
           <div className="text-xl font-bold text-indigo-600 mt-1">{collectionRate}%</div>
         </div>
       </div>
+
+      <DueDatePanel
+        years={ledgerYears}
+        classes={classes}
+        unconfirmed={ledgers.filter((l) => !l.due_date_confirmed && Number(l.balance_amount) > 0).length}
+        {...reportChange}
+      />
 
       {/* Filters Bar */}
       <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
@@ -653,7 +673,10 @@ export default function FeeSchedulesPage() {
                           >
                             ₹{Number(l.balance_amount).toLocaleString("en-IN")}
                           </div>
-                          <div className="text-[10px] text-slate-400">Due: {l.due_date}</div>
+                          <div className="text-[10px] text-slate-400">
+                            Due: {l.due_date}
+                            {!l.due_date_confirmed && <span className="font-semibold text-amber-700"> (not confirmed)</span>}
+                          </div>
                         </td>
 
                         {/* Status */}
@@ -956,11 +979,11 @@ export default function FeeSchedulesPage() {
                                         No receipts recorded yet for this student
                                       </div>
                                     ) : (
-                                      <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1">
+                                      <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
                                         {l.payments.map((p) => (
                                           <div
                                             key={p.id}
-                                            className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200 text-[11px]"
+                                            className="flex flex-wrap items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200 text-[11px]"
                                           >
                                             <div>
                                               <span className="font-mono font-semibold text-indigo-700">
@@ -970,13 +993,21 @@ export default function FeeSchedulesPage() {
                                                 ({p.payment_mode})
                                               </span>
                                             </div>
-                                            <div className="font-bold text-emerald-600">
+                                            <div className={`font-bold ${p.reversal_kind ? "text-slate-400 line-through" : "text-emerald-600"}`}>
                                               ₹{Number(p.amount).toLocaleString("en-IN")}
                                             </div>
+                                            {p.reversal_kind ? (
+                                              <span className="w-full text-[10px] font-semibold text-amber-700">
+                                                {p.reversal_kind === "REFUND" ? "Refunded" : "Reversed"}
+                                              </span>
+                                            ) : (
+                                              <ReversePayment payment={p} {...reportChange} />
+                                            )}
                                           </div>
                                         ))}
                                       </div>
                                     )}
+                                    <LedgerFeeForm key={`${l.total_amount}-${l.due_date}`} ledger={l} {...reportChange} />
                                   </div>
                                 </div>
                               </div>

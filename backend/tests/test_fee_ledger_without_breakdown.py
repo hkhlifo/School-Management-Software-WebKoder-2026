@@ -13,6 +13,7 @@ from app.api.v1.student import fees as student_fees
 def fee_record(total, paid, due_in_days):
     return SimpleNamespace(
         id="ledger-1",
+        tenant_id="school-1",
         fee_structure_id=None,
         total_amount=Decimal(total),
         paid_amount=Decimal(paid),

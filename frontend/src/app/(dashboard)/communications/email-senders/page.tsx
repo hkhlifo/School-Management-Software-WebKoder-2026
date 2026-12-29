@@ -20,7 +20,9 @@ type Sender = {
   associated: boolean;
   readiness_checked_at: string | null;
   dns_records: DnsRecord[];
+  managed: boolean;
 };
+type ManagedOption = { domain: string | null; reply_to: string | null };
 
 const API = "/api/v1/admin/email-senders";
 const inputClass = "w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none";
@@ -49,10 +51,13 @@ export default function EmailSendersPage() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ display_name: "", from_email: "", reply_to_email: "" });
+  const [managed, setManaged] = useState<ManagedOption>();
+  const [managedForm, setManagedForm] = useState({ display_name: "", local_part: "office" });
 
   const load = useCallback(async () => {
     try {
       setSenders((await call(API)) as Sender[]);
+      setManaged((await call(`${API}/managed`)) as ManagedOption);
       setError(undefined);
     } catch (e) {
       setError((e as Error).message);
@@ -87,6 +92,11 @@ export default function EmailSendersPage() {
     if (ok) setForm({ display_name: "", from_email: "", reply_to_email: "" });
   }
 
+  async function registerManaged(event: FormEvent) {
+    event.preventDefault();
+    if (await act(`${API}/managed`, managedForm)) setManagedForm({ display_name: "", local_part: "office" });
+  }
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -119,6 +129,34 @@ export default function EmailSendersPage() {
         </div>
       </form>
 
+      {managed?.domain && (
+        <form onSubmit={registerManaged} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <h2 className="font-semibold text-slate-900">No domain of your own? Use a WebKoder address</h2>
+            <p className="mt-1 text-sm text-slate-600">
+              WebKoder publishes the DNS records for you. Sending starts after the same checks pass.
+              {managed.reply_to
+                ? ` Replies go to ${managed.reply_to}, the contact address in your school profile.`
+                : " Add a contact email to your school profile first, or parents cannot reply."}
+            </p>
+          </div>
+          <label className="text-sm text-slate-700">Display name
+            <input required maxLength={150} className={inputClass} value={managedForm.display_name}
+              onChange={(e) => setManagedForm({ ...managedForm, display_name: e.target.value })} />
+          </label>
+          <label className="text-sm text-slate-700">Address
+            <span className="flex items-center gap-2">
+              <input required maxLength={40} pattern="[A-Za-z0-9.\-]+" className={inputClass} value={managedForm.local_part}
+                onChange={(e) => setManagedForm({ ...managedForm, local_part: e.target.value })} />
+              <span className="text-slate-600">@{managed.domain}</span>
+            </span>
+          </label>
+          <div className="sm:col-span-2">
+            <button type="submit" disabled={busy} className={buttonClass}>Register WebKoder address</button>
+          </div>
+        </form>
+      )}
+
       {senders?.length === 0 && <p className="text-sm text-slate-600">No sender is registered yet.</p>}
       {senders?.map((sender) => (
         <section key={sender.id} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
@@ -136,7 +174,7 @@ export default function EmailSendersPage() {
                 {sender.status === "VERIFIED" && !sender.is_default && (
                   <button type="button" disabled={busy} className={buttonClass} onClick={() => act(`${API}/${sender.id}/default`)}>Make default</button>
                 )}
-                <button type="button" disabled={busy} className={`${buttonClass} text-red-700`}
+                <button type="button" disabled={busy} className={`${buttonClass} !text-red-700`}
                   onClick={() => window.confirm("Revoke this sender? Sending from it stops immediately.") && act(`${API}/${sender.id}/revoke`)}>
                   Revoke
                 </button>
@@ -151,6 +189,9 @@ export default function EmailSendersPage() {
               <Check ok={sender.associated && ["ENABLED", "REINSTATED"].includes(sender.tenant_sending_status ?? "")}
                 label="School sending account ready" />
             </ul>
+          )}
+          {sender.managed && sender.status !== "REVOKED" && sender.status !== "VERIFIED" && (
+            <p className="text-sm text-slate-600">WebKoder publishes these records. You do not need to do anything.</p>
           )}
           {sender.dns_records.length > 0 && (
             <div className="overflow-x-auto">

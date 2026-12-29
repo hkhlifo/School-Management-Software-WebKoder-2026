@@ -113,6 +113,7 @@ class SchoolNotificationSetting(Base, SchoolTenantAliasMixin):
         UniqueConstraint("school_id", name="uq_school_notification_settings_school_id"),
         CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
         CheckConstraint("max_retries >= 0 AND max_retries <= 20", name="max_retries_range"),
+        CheckConstraint("daily_email_limit IS NULL OR daily_email_limit >= 0", name="daily_email_limit_nonneg"),
     )
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True, default=generate_sns_id, index=True)
@@ -128,6 +129,25 @@ class SchoolNotificationSetting(Base, SchoolTenantAliasMixin):
     attendance_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     fee_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     payment_confirmations_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    late_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    homework_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    exam_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    result_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    announcements_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    # NULL uses the default schedule in app.services.school_emails.
+    fee_reminder_schedule: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    # Most real emails this school may send in 24 hours. NULL uses SES_SCHOOL_DAILY_LIMIT.
+    daily_email_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     quiet_hours_start: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     quiet_hours_end: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata", nullable=False)
@@ -677,6 +697,8 @@ class NotificationDelivery(Base, SchoolTenantAliasMixin):
         ),
         Index("idx_ndel_school_status_retry", "school_id", "status", "next_retry_at"),
         Index("idx_ndel_school_notification_channel", "school_id", "notification_id", "channel"),
+        Index("idx_ndel_school_submission", "school_id", "submission_started_at",
+              postgresql_where=text("submission_started_at IS NOT NULL")),
         CheckConstraint("btrim(school_id) <> ''", name="school_id_nonempty"),
         CheckConstraint("channel IN ('EMAIL', 'SMS', 'IN_APP', 'PUSH')", name="channel_valid"),
         CheckConstraint(

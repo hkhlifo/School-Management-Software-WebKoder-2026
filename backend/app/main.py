@@ -17,11 +17,13 @@ from app.api.v1.admin.academics import router as academics_router
 from app.api.v1.admin.audit import router as audit_router
 from app.api.v1.admin.auth import router as auth_router
 from app.api.v1.admin.certificates import router as admin_certificates_router
+from app.api.v1.admin.communication_settings import router as admin_communication_settings_router
 from app.api.v1.admin.communications import router as admin_communications_router
 from app.api.v1.admin.email_senders import router as admin_email_senders_router
 from app.api.v1.ses_events import router as ses_events_router
 from app.api.v1.admin.dashboard import router as dashboard_router
 from app.api.v1.admin.principal import router as admin_principal_router
+from app.api.v1.admin.school_communications import router as admin_school_communications_router
 from app.api.v1.admin.subjects import router as subjects_router
 from app.api.v1.principal import router as principal_router
 from app.api.v1.students import router as students_router
@@ -186,6 +188,8 @@ app.include_router(auth_router, prefix="/api/v1/admin")
 app.include_router(dashboard_router, prefix="/api/v1/admin")
 app.include_router(admin_certificates_router, prefix="/api/v1/admin")
 app.include_router(admin_communications_router, prefix="/api/v1/admin")
+app.include_router(admin_communication_settings_router, prefix="/api/v1/admin")
+app.include_router(admin_school_communications_router, prefix="/api/v1/admin")
 app.include_router(admin_email_senders_router, prefix="/api/v1/admin")
 app.include_router(admin_principal_router, prefix="/api/v1/admin")
 app.include_router(subjects_router, prefix="/api/v1/admin")

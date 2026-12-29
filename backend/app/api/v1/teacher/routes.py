@@ -33,6 +33,7 @@ from app.models.portal_extensions import (
     StaffLeaveBalance,
     LeaveStatus,
 )
+from app.services.school_emails import queue_homework
 
 router = APIRouter(prefix="", tags=["Teacher Portal API"])
 
@@ -201,6 +202,7 @@ async def get_teacher_dashboard_summary(
     stmt_notices = select(func.count(Notice.id)).where(
         Notice.school_id == school_id,
         Notice.is_published == True,
+        Notice.published_at <= func.now(),
         or_(Notice.target_audience == "TEACHERS", Notice.target_audience == "ALL"),
     )
     res_notices = await session.execute(stmt_notices)
@@ -589,6 +591,7 @@ async def get_teacher_notices(
         .where(
             Notice.school_id == school_id,
             Notice.is_published == True,
+            Notice.published_at <= func.now(),
             or_(Notice.target_audience == "TEACHERS", Notice.target_audience == "ALL"),
         )
         .order_by(Notice.published_at.desc())
@@ -972,6 +975,7 @@ async def create_homework(
     )
     session.add(hw)
     await session.flush()  # generates hw.id, which the audit entry requires
+    await queue_homework(session, hw, "HOMEWORK_ASSIGNED", teacher_id)
 
     audit = AuditLog(
         id=generate_id("aud"),

@@ -60,6 +60,8 @@ from app.services.email_verification_service import (
 from app.services.notification_recipient_resolver import NotificationRecipientResolver
 from app.services.student_rate_limit import RateLimitExceededError, StudentRateLimitService
 
+from notification_schema import add_notification_setting_columns
+
 mig_013 = importlib.import_module("app.db.migrations.013_notification_database_foundation")
 mig_014 = importlib.import_module("app.db.migrations.014_email_verification_foundation")
 mig_015 = importlib.import_module("app.db.migrations.015_bulk_email_verification_and_invitations")
@@ -216,6 +218,7 @@ async def ev_pg_env():
 
     # Run migrations 013 + 014 + 015 as migrator role, and verify 014 idempotency.
     await mig_013.run_migration(database_url=mig_pg_url)
+    await add_notification_setting_columns(mig_pg_url)
     await mig_014.run_migration(database_url=mig_pg_url)
     await mig_014.run_migration(database_url=mig_pg_url)
     await mig_015.run_migration(database_url=mig_pg_url)

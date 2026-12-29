@@ -46,6 +46,11 @@ interface FeeInstallment {
   transaction_id: string | null;
 }
 
+interface Reversal {
+  kind: "REFUND" | "REVERSAL";
+  reversed_at: string;
+}
+
 interface DigitalReceipt {
   receipt_id: string;
   receipt_number: string;
@@ -55,6 +60,7 @@ interface DigitalReceipt {
   payment_mode: string;
   transaction_reference: string | null;
   paid_at: string;
+  reversal: Reversal | null;
 }
 
 interface FeeLedgerData {
@@ -88,6 +94,7 @@ interface ReceiptDetailPayload {
     transaction_reference: string | null;
     notes: string | null;
     verification_hash: string;
+    reversal: Reversal | null;
   };
   student: {
     student_id: string;
@@ -205,6 +212,7 @@ export default function StudentFeesPage() {
   }
 
   const { summary } = data;
+  const validReceipt = data.receipts.find((receipt) => !receipt.reversal);
 
   return (
     <div className="space-y-6">
@@ -437,9 +445,9 @@ export default function StudentFeesPage() {
                             </span>
                           )}
 
-                          {data.receipts.length > 0 && inst.amount_paid > 0 && (
+                          {validReceipt && inst.amount_paid > 0 && (
                             <button
-                              onClick={() => handleOpenReceipt(data.receipts[0].receipt_id)}
+                              onClick={() => handleOpenReceipt(validReceipt.receipt_id)}
                               className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition"
                               title="View Payment Receipt"
                             >
@@ -490,6 +498,11 @@ export default function StudentFeesPage() {
                     <tr key={r.receipt_id} className="hover:bg-slate-50/50 transition-colors">
                       <td className="py-4 px-6 font-mono font-bold text-blue-700">
                         {r.receipt_number}
+                        {r.reversal && (
+                          <span className="ml-2 font-sans text-[10px] font-bold text-amber-700">
+                            {r.reversal.kind === "REFUND" ? "Refunded" : "Reversed"}
+                          </span>
+                        )}
                       </td>
                       <td className="py-4 px-4 font-semibold text-slate-700">
                         {new Date(r.paid_at).toLocaleDateString("en-IN", {
@@ -703,6 +716,13 @@ export default function StudentFeesPage() {
                   </div>
                 </div>
 
+                {receiptDetail.receipt.reversal && (
+                  <p className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs font-bold text-amber-900">
+                    This payment was {receiptDetail.receipt.reversal.kind === "REFUND" ? "refunded" : "reversed"} on{" "}
+                    {receiptDetail.receipt.reversal.reversed_at.slice(0, 10)}. This receipt is no longer valid.
+                  </p>
+                )}
+
                 {/* Receipt Metadata Grid */}
                 <div className="grid grid-cols-2 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-200 text-xs">
                   <div>
@@ -799,7 +819,7 @@ export default function StudentFeesPage() {
                         </td>
                         <td className="py-3 px-4 text-right text-emerald-700 text-base">
                           ₹
-                          {receiptDetail.receipt.amount_paid.toLocaleString("en-IN", {
+                          {(receiptDetail.receipt.reversal ? 0 : receiptDetail.receipt.amount_paid).toLocaleString("en-IN", {
                             minimumFractionDigits: 2,
                           })}
                         </td>

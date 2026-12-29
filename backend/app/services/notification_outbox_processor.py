@@ -1,18 +1,21 @@
 """Bounded, single-school transactional outbox processing."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from html import escape
+import logging
 import os
 from random import uniform
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import config
+from app.core.safe_errors import safe_error
 from app.core.tenant_context import current_tenant_ctx, resolve_active_school_id
 from app.db.runtime_security import inspect_runtime_db_role
 from app.db.principal_sessions import principal_routing_enabled, principal_session
@@ -38,10 +41,13 @@ from app.models.notifications import (
 )
 from app.models.school import School
 from app.models.student_lifecycle import GuardianPermission, GuardianRelationship
+from app.services.attendance_absence_notifications import process_absences
+from app.services.audit import record_audit_log
 from app.services.bulk_email_verification_service import (
     DeliveryOutcomeReconciler,
     EmailVerificationDispatcher,
     SchoolEmailVerificationConfig,
+    verified_email_sender,
 )
 from app.services.email_delivery_provider import (
     DeliveryEvent,
@@ -58,11 +64,24 @@ from app.services.email_verification_service import (
     EmailVerificationService,
 )
 from app.services.notification_eligibility_engine import NotificationEligibilityEngine
+from app.services.payment_confirmation_notifications import PAYMENT_CONFIRMATION, process_payment_confirmations
+from app.services.school_emails import (
+    SCHOOL_EMAIL,
+    compose,
+    get_settings,
+    process_fanouts,
+    process_fee_scan,
+    school_zone,
+)
 from app.services.ses_provider import SesEmailDeliveryProvider
-from app.services.ses_sender_service import READY_TENANT_STATUSES
+from app.services.ses_sender_service import READY_TENANT_STATUSES, DnsTxtResolver, SenderService, SesProvisioner
+
+logger = logging.getLogger(__name__)
 
 INVITATION = "EMAIL_VERIFICATION_INVITATION"
 REMINDER = "EMAIL_VERIFICATION_REMINDER"
+EMAIL_EVENTS = (INVITATION, REMINDER, SCHOOL_EMAIL)
+_CATEGORY = NotificationOutbox.payload_json["category"].astext
 LEASE = timedelta(seconds=60)
 SEND_TIMEOUT = 20
 REAL = "REAL"
@@ -70,11 +89,22 @@ SIMULATED = "SIMULATED"
 # An uncertain real submission is treated as never accepted only after this long without
 # any SES evidence, and only once newer SES events prove the event pipeline was working.
 UNCERTAIN_WINDOW = timedelta(hours=6)
+# How old a sender check may get before the worker repeats it.
+SENDER_CHECK_VERIFIED, SENDER_CHECK_OTHER = timedelta(hours=24), timedelta(hours=1)
 
 
 def live_ses_sending(provider) -> bool:
     """Real SES sending is enabled explicitly and only for the SES adapter."""
     return isinstance(provider, SesEmailDeliveryProvider) and os.environ.get("SES_LIVE_SENDING") == "1"
+
+
+def in_quiet_hours(settings, now: datetime) -> bool:
+    """Whether the school's quiet hours cover this moment. A start after the end crosses midnight."""
+    start, end = (settings.quiet_hours_start, settings.quiet_hours_end) if settings else (None, None)
+    if not start or not end or start == end:
+        return False
+    clock = f"{now.astimezone(school_zone(settings)):%H:%M}"
+    return start <= clock < end if start < end else clock >= start or clock < end
 
 
 def verification_message(school_name: str, link: str) -> tuple[str, str, str]:
@@ -166,6 +196,11 @@ async def load_targets(session, school_id: str, event):
     return (invitation, reminder) if reminder is not None else empty
 
 
+def attempt_address(attempt, invitation) -> str | None:
+    """Where an attempt went. Verification emails take it from the invitation, school emails record it."""
+    return invitation.normalized_email if invitation else attempt.destination_address
+
+
 async def apply_suppression(session, school_id, provider_name, notification, attempt,
                             invitation, reminder, evidence, now) -> None:
     """Permanent bounce or complaint: suppress the address for this school and stop its reminders."""
@@ -173,10 +208,12 @@ async def apply_suppression(session, school_id, provider_name, notification, att
     attempt.suppressed_at = attempt.suppressed_at or now
     attempt.error_code = evidence
     await DeliveryOutcomeReconciler.record_suppression(
-        session, school_id=school_id, normalized_email=invitation.normalized_email,
+        session, school_id=school_id, normalized_email=attempt_address(attempt, invitation),
         suppression_type=evidence, reason=evidence, provider_name=provider_name,
         correlation_ref=attempt.id, now=now,
     )
+    if invitation is None:
+        return
     if reminder:
         if reminder.status != ReminderStatus.CANCELLED:
             reminder.cancelled_at = now
@@ -221,6 +258,9 @@ class NotificationOutboxProcessor:
         # Only the SES adapter submits real mail; every other provider is a simulation.
         self.provenance = REAL if isinstance(provider, SesEmailDeliveryProvider) else SIMULATED
         self.live = live_ses_sending(provider)
+        # Measured at the start of run(), for the worker's log and metrics.
+        self.oldest_due_seconds = 0
+        self.held = 0
 
     @asynccontextmanager
     async def _transaction(self):
@@ -247,15 +287,19 @@ class NotificationOutboxProcessor:
             await apply_pg_tenant_gucs(session, tenant_id, self.school_id)
             yield session
 
-    async def run(self, *, limit: int = 20) -> int:
+    async def run(self, *, limit: int = 20, stop: Callable[[], bool] = lambda: False) -> int:
+        """Send up to limit due emails and return how many were claimed. stop ends it between two emails."""
         if not 1 <= limit <= 100:
             raise ValueError("Batch limit must be between 1 and 100")
         await self.recover(limit=limit)
         if self.provenance == REAL:
             await self.resolve_uncertain(limit=limit)
+        room, quiet = await self._send_window()
         claimed = 0
-        for _ in range(limit):
-            claim = await self.claim()
+        for _ in range(min(limit, room)):
+            if stop():
+                break
+            claim = await self.claim(quiet=quiet)
             if claim is None:
                 break
             claimed += 1
@@ -295,18 +339,133 @@ class NotificationOutboxProcessor:
                 break
         return claimed
 
-    async def claim(self) -> Claim | None:
+    async def produce(self, *, limit: int = 20) -> int:
+        """Turn the school's events into messages: notices, receipts, fan-outs and fee reminders."""
+        steps = {
+            "absences": lambda session: process_absences(session, self.school_id, limit=limit),
+            "payments": lambda session: process_payment_confirmations(session, self.school_id, limit=limit),
+            "fan-out": lambda session: process_fanouts(session, self.school_id),
+            "fee-scan": lambda session: process_fee_scan(session, self.school_id),
+        }
+        done, failed = 0, []
+        async with self._transaction() as session:
+            operational, _, _ = await NotificationEligibilityEngine._check_school_operational(
+                session, self.school_id
+            )
+            if not operational:
+                return 0
+            for name, step in steps.items():
+                try:
+                    # A savepoint per step: one failing step cannot undo or stop the others.
+                    async with session.begin_nested():
+                        done += await step(session)
+                except Exception as exc:
+                    logger.error("Event step failed step=%s school=%s error=%s", name, self.school_id, safe_error(exc))
+                    failed.append(name)
+        if failed:
+            # The other steps are committed. The caller counts the failure and carries on.
+            raise RuntimeError(f"Event steps failed: {', '.join(failed)}")
+        return done
+
+    async def recheck_senders(self, provisioner: SesProvisioner, resolver: DnsTxtResolver, *, limit: int = 5) -> int:
+        """Check sender domains again, so one that lost its DNS proof or SES approval stops sending."""
+        sender, identity = SchoolSenderIdentity, SchoolSesIdentity
+        in_use = (
+            sender.school_id == self.school_id, sender.channel == "EMAIL", sender.is_active.is_(True),
+            sender.verification_status != SenderVerificationStatus.REVOKED.value,
+        )
+        for checked in range(limit):
+            async with self._transaction() as session:
+                now = await session.scalar(select(func.clock_timestamp()))
+                verified = sender.verification_status == SenderVerificationStatus.VERIFIED.value
+                domain = await session.scalar(
+                    select(identity.id)
+                    .join(sender, (sender.ses_identity_id == identity.id) & (sender.school_id == identity.school_id))
+                    .where(
+                        *in_use, identity.revoked_at.is_(None),
+                        or_(
+                            identity.readiness_checked_at.is_(None),
+                            identity.readiness_checked_at < case(
+                                (verified, now - SENDER_CHECK_VERIFIED), else_=now - SENDER_CHECK_OTHER,
+                            ),
+                        ),
+                    )
+                    .order_by(identity.readiness_checked_at.nulls_first(), identity.id)
+                    .limit(1)
+                )
+                if domain is None:
+                    return checked
+                service = SenderService(
+                    session, school_id=self.school_id, user_id=None, provisioner=provisioner, resolver=resolver,
+                )
+                # Every address on the domain shares its fate.
+                for found in (await session.scalars(select(sender).where(*in_use, sender.ses_identity_id == domain))).all():
+                    before = found.verification_status
+                    view = await service.sync(found.id)
+                    if view.status == before:
+                        continue
+                    logger.warning("Sender status changed school=%s from=%s to=%s", self.school_id, before, view.status)
+                    await record_audit_log(
+                        session, None, "SENDER_STATUS_CHANGED", "SCHOOL_SENDER", view.id, school_id=self.school_id,
+                        details={"from": before, "to": view.status, "source": "worker"},
+                    )
+        return limit
+
+    async def _send_window(self) -> tuple[int, bool]:
+        """How many more real emails the school may send now, and whether its quiet hours apply."""
+        async with self._transaction() as session:
+            settings = await get_settings(session, self.school_id)
+            now = await session.scalar(select(func.clock_timestamp()))
+            quiet = in_quiet_hours(settings, now)
+            if self.provenance != REAL:
+                return 100, quiet
+            oldest = await session.scalar(select(func.min(NotificationOutbox.available_at)).where(*self._due(quiet)))
+            self.oldest_due_seconds = int((now - oldest).total_seconds()) if oldest else 0
+            self.held = await session.scalar(
+                select(func.count(NotificationOutbox.id)).where(
+                    NotificationOutbox.school_id == self.school_id,
+                    NotificationOutbox.event_type.in_(EMAIL_EVENTS),
+                    NotificationOutbox.status == Outbox.HELD,
+                )
+            )
+            limit = config.SES_SCHOOL_DAILY_LIMIT
+            if settings and settings.daily_email_limit is not None:
+                limit = min(limit, settings.daily_email_limit)
+            sent = await session.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    NotificationDelivery.school_id == self.school_id,
+                    NotificationDelivery.provenance == REAL,
+                    NotificationDelivery.submission_started_at > now - timedelta(hours=24),
+                )
+            )
+        if sent >= limit:
+            logger.warning("School %s reached its 24-hour email limit of %s", self.school_id, limit)
+        return max(0, limit - sent), quiet
+
+    def _due(self, quiet: bool) -> list:
+        """Which queued emails may go out now."""
+        conditions = [
+            NotificationOutbox.school_id == self.school_id,
+            NotificationOutbox.event_type.in_(EMAIL_EVENTS),
+            NotificationOutbox.status == Outbox.PENDING,
+            NotificationOutbox.available_at <= func.clock_timestamp(),
+        ]
+        if quiet:
+            # A receipt answers something the parent just did, so only receipts are sent at night.
+            conditions.append(or_(NotificationOutbox.event_type != SCHOOL_EMAIL, _CATEGORY == PAYMENT_CONFIRMATION))
+        return conditions
+
+    async def claim(self, *, quiet: bool = False) -> Claim | None:
         async with self._transaction() as session:
             while True:
                 event = await session.scalar(
                     select(NotificationOutbox)
-                    .where(
-                        NotificationOutbox.school_id == self.school_id,
-                        NotificationOutbox.event_type.in_([INVITATION, REMINDER]),
-                        NotificationOutbox.status == Outbox.PENDING,
-                        NotificationOutbox.available_at <= func.clock_timestamp(),
+                    .where(*self._due(quiet))
+                    # A large announcement must not hold up an absence alert or a receipt.
+                    .order_by(
+                        case((_CATEGORY == "ANNOUNCEMENT", 1), else_=0),
+                        NotificationOutbox.available_at, NotificationOutbox.id,
                     )
-                    .order_by(NotificationOutbox.available_at, NotificationOutbox.id)
                     .limit(1)
                     .with_for_update(skip_locked=True)
                 )
@@ -379,6 +538,8 @@ class NotificationOutboxProcessor:
             if latest and (latest[1].status != Delivery.FAILED or latest[1].provenance != self.provenance):
                 self._release(event, Outbox.HELD, "PREVIOUS_SUBMISSION_UNCERTAIN")
                 return None
+            if event.event_type == SCHOOL_EMAIL:
+                return await self._prepare_school_email(session, event, latest)
             invitation, reminder = await self._targets(session, event)
             if invitation is None:
                 self._release(event, Outbox.FAILED, "INVALID_EVENT")
@@ -407,14 +568,10 @@ class NotificationOutboxProcessor:
             if not operational or not email_enabled or not settings.auto_external_dispatch_enabled:
                 self._cancel(event, invitation, reminder, reason or "EXTERNAL_DISPATCH_DISABLED", now)
                 return None
-            suppression = await session.scalar(
-                select(EmailSuppression.id).where(
-                    EmailSuppression.school_id == self.school_id,
-                    EmailSuppression.normalized_email == invitation.normalized_email,
-                    EmailSuppression.is_active.is_(True),
-                )
-            )
-            if suppression or await self._has_revoked_permission(session, invitation.guardian_profile_id):
+            if (
+                await self._suppressed(session, invitation.normalized_email)
+                or await self._has_revoked_permission(session, invitation.guardian_profile_id)
+            ):
                 self._cancel(event, invitation, reminder, "RECIPIENT_SUPPRESSED", now)
                 return None
             sender, failure = await EmailVerificationDispatcher.resolve_dispatch_sender(
@@ -447,33 +604,11 @@ class NotificationOutboxProcessor:
             )
             if capture.link is None:
                 raise RuntimeError("Verification challenge was not prepared")
-            if latest is not None:
-                notification, previous = latest
-                number = previous.attempt_number + 1
-            else:
-                notification = Notification(
-                    school_id=self.school_id, outbox_id=event.id, event_type=event.event_type,
-                    guardian_profile_id=invitation.guardian_profile_id, recipient_user_id=invitation.user_id,
-                    recipient_type="GUARDIAN_PROFILE" if invitation.guardian_profile_id else "USER",
-                    idempotency_key=f"outbox:{event.id}:EMAIL",
-                    body_text="Email ownership verification",
-                )
-                session.add(notification)
-                await session.flush()
-                number = 1
-            notification.status = Delivery.PROCESSING
-            now = await session.scalar(select(func.clock_timestamp()))
-            if now >= event.lease_expires_at:
-                raise RuntimeError("Lease expired while preparing verification")
-            event.lease_expires_at = now + LEASE
-            attempt = NotificationDelivery(
-                school_id=self.school_id, notification_id=notification.id, channel="EMAIL",
-                attempt_number=number, retry_count=number - 1,
-                idempotency_key=f"outbox:{event.id}:EMAIL:{number}",
-                sender_identity_id=sender.id, provider_name=self.provider.name,
-                submission_started_at=now, provenance=self.provenance, status=Delivery.PROCESSING,
+            notification, attempt = await self._open_attempt(
+                session, event, latest, sender,
+                guardian_profile_id=invitation.guardian_profile_id, recipient_user_id=invitation.user_id,
+                body_text="Email ownership verification",
             )
-            session.add(attempt)
             target = reminder or invitation
             target.status = "PROCESSING"
             target.last_challenge_id = challenge.challenge_id
@@ -496,6 +631,102 @@ class NotificationOutboxProcessor:
                 reply_to=sender.reply_to_email,
                 provider_tenant=provider_tenant,
             )
+
+    async def _open_attempt(self, session, event, latest, sender, *, destination=None, **content):
+        """The event's notification and a new attempt, with the lease extended to cover the send."""
+        if latest is not None:
+            notification, previous = latest
+            number = previous.attempt_number + 1
+            for name, value in content.items():
+                setattr(notification, name, value)
+        else:
+            notification = Notification(
+                school_id=self.school_id, outbox_id=event.id, event_type=event.event_type,
+                recipient_type="GUARDIAN_PROFILE" if content.get("guardian_profile_id") else "USER",
+                idempotency_key=f"outbox:{event.id}:EMAIL", **content,
+            )
+            session.add(notification)
+            await session.flush()
+            number = 1
+        notification.status = Delivery.PROCESSING
+        now = await session.scalar(select(func.clock_timestamp()))
+        if now >= event.lease_expires_at:
+            raise RuntimeError("Lease expired while preparing the email")
+        event.lease_expires_at = now + LEASE
+        attempt = NotificationDelivery(
+            school_id=self.school_id, notification_id=notification.id, channel="EMAIL",
+            attempt_number=number, retry_count=number - 1,
+            idempotency_key=f"outbox:{event.id}:EMAIL:{number}", destination_address=destination,
+            sender_identity_id=sender.id, provider_name=self.provider.name,
+            submission_started_at=now, provenance=self.provenance, status=Delivery.PROCESSING,
+        )
+        session.add(attempt)
+        await session.flush()
+        return notification, attempt
+
+    async def _prepare_school_email(self, session, event, latest) -> EmailSubmission | None:
+        """Write one school email from the current records, or close the event with the reason."""
+        now = await session.scalar(select(func.clock_timestamp()))
+        operational, reason, _ = await NotificationEligibilityEngine._check_school_operational(
+            session, self.school_id
+        )
+        email = reason or "SCHOOL_INACTIVE"
+        if operational:
+            try:
+                async with session.begin_nested():
+                    email = await compose(session, self.school_id, event, now)
+            except Exception as exc:
+                # Close this one, so a single broken message cannot stop the school's other emails.
+                logger.error(
+                    "School email not written event=%s school=%s error=%s", event.id, self.school_id, safe_error(exc),
+                )
+                self._release(event, Outbox.FAILED, "COMPOSE_FAILED")
+                return None
+        if not isinstance(email, str) and await self._suppressed(session, email.address):
+            email = "RECIPIENT_SUPPRESSED"
+        if isinstance(email, str):
+            self._release(event, Outbox.CANCELLED, email)
+            event.processed_at = now
+            return None
+        sender = await verified_email_sender(session, self.school_id)
+        if sender is None:
+            self._release(event, Outbox.FAILED, "SENDER_IDENTITY_UNVERIFIED")
+            return None
+        provider_tenant = None
+        if self.provenance == REAL:
+            provider_tenant = await self._ses_tenant(session, sender)
+            if provider_tenant is None:
+                self._release(event, Outbox.FAILED, "SENDER_NOT_READY")
+                return None
+        notification, attempt = await self._open_attempt(
+            session, event, latest, sender, destination=email.address,
+            guardian_profile_id=email.guardian_profile_id, recipient_user_id=email.user_id,
+            student_id=email.student_id, template_id=email.template_id,
+            subject=email.subject, body_text=email.body_text,
+            metadata_json={"template": email.template.code, "category": email.template.category},
+        )
+        return EmailSubmission(
+            school_id=self.school_id,
+            notification_id=notification.id,
+            attempt_id=attempt.id,
+            sender=sender.from_email,
+            sender_name=sender.display_name,
+            destination=email.address,
+            subject=email.subject,
+            body_text=email.body_text,
+            body_html=email.body_html,
+            reply_to=sender.reply_to_email,
+            provider_tenant=provider_tenant,
+        )
+
+    async def _suppressed(self, session, address: str) -> bool:
+        return await session.scalar(
+            select(EmailSuppression.id).where(
+                EmailSuppression.school_id == self.school_id,
+                EmailSuppression.normalized_email == address,
+                EmailSuppression.is_active.is_(True),
+            ).limit(1)
+        ) is not None
 
     async def _ses_tenant(self, session, sender) -> str | None:
         """The SES tenant name when this sender is ready in the provider's account, else None."""
@@ -541,14 +772,7 @@ class NotificationOutboxProcessor:
         )
         if sender is None or await self._ses_tenant(session, sender) != submission.provider_tenant:
             return False
-        suppressed = await session.scalar(
-            select(EmailSuppression.id).where(
-                EmailSuppression.school_id == self.school_id,
-                EmailSuppression.normalized_email == submission.destination,
-                EmailSuppression.is_active.is_(True),
-            )
-        )
-        return suppressed is None
+        return not await self._suppressed(session, submission.destination)
 
     async def _latest(self, session, event_id):
         return (
@@ -671,7 +895,7 @@ class NotificationOutboxProcessor:
                     select(NotificationOutbox)
                     .where(
                         NotificationOutbox.school_id == self.school_id,
-                        NotificationOutbox.event_type.in_([INVITATION, REMINDER]),
+                        NotificationOutbox.event_type.in_(EMAIL_EVENTS),
                         NotificationOutbox.status == Outbox.PROCESSING,
                         or_(NotificationOutbox.lease_expires_at.is_(None),
                             NotificationOutbox.lease_expires_at <= func.clock_timestamp()),
@@ -735,7 +959,7 @@ class NotificationOutboxProcessor:
                           & (NotificationDelivery.school_id == Notification.school_id))
                     .where(
                         NotificationOutbox.school_id == self.school_id,
-                        NotificationOutbox.event_type.in_([INVITATION, REMINDER]),
+                        NotificationOutbox.event_type.in_(EMAIL_EVENTS),
                         NotificationOutbox.status == Outbox.HELD,
                         NotificationDelivery.channel == "EMAIL",
                         NotificationDelivery.status == Delivery.UNKNOWN_OUTCOME,
@@ -804,7 +1028,7 @@ class NotificationOutboxProcessor:
             if attempt.status == Delivery.SUPPRESSED:
                 return True
             invitation, reminder = await self._targets(session, event)
-            if invitation is None:
+            if invitation is None and event.event_type != SCHOOL_EMAIL:
                 return False
             attempt.provider_accepted_at = attempt.provider_accepted_at or now
             attempt.provider_message_id = attempt.provider_message_id or (

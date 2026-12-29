@@ -32,6 +32,7 @@ from app.services.attendance_absence_notifications import enqueue_absences
 from app.services.attendance_register import (
     ATTENDANCE_CREDIT, get_register, get_register_records, get_roster, lock_register, parse_register_date,
 )
+from app.services.school_emails import queue_fanout
 
 router = APIRouter(prefix="", tags=["Teacher Portal - Attendance Register"])
 
@@ -503,6 +504,10 @@ async def finalize_daily_attendance(
     register.last_modified_by_user_id = teacher_id
     queued = await enqueue_absences(
         session, register, [student for student, record in records.items() if record.status == "ABSENT"], teacher_id,
+    )
+    await queue_fanout(
+        session, school, "ATTENDANCE_LATE", register.id, actor_id=teacher_id,
+        student_ids=[student for student, record in records.items() if record.status == "LATE"],
     )
     session.add(AuditLog(
         school_id=school, actor_user_id=teacher_id, action="TEACHER_FINALIZED_ATTENDANCE",

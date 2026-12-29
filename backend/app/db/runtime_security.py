@@ -277,15 +277,23 @@ ALTER DEFAULT PRIVILEGES FOR ROLE sms_migrator IN SCHEMA public
 """
 
 WORKER_ROLE_SQL_TEMPLATE = """
--- 3. Future Notification Worker Role (least-privilege background dispatcher)
+-- 3. Notification Worker Role (least-privilege email dispatcher). Grant the same list to every
+--    02E worker login. It reads school records to write emails and changes only delivery state.
 CREATE ROLE sms_notification_worker WITH LOGIN PASSWORD '<STRONG_WORKER_PASSWORD>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
 REVOKE ALL ON SCHEMA public FROM sms_notification_worker;
 GRANT USAGE ON SCHEMA public TO sms_notification_worker;
 GRANT SELECT ON schools, tenants, users, student_profiles, guardian_profiles,
-    guardian_relationships, guardian_permissions, student_guardians,
-    school_notification_settings, school_sender_identities, notification_templates,
-    notification_preferences TO sms_notification_worker;
-GRANT SELECT, INSERT, UPDATE ON notification_outbox, notifications, notification_deliveries TO sms_notification_worker;
-GRANT SELECT ON notification_push_devices TO sms_notification_worker;
+    guardian_relationships, guardian_permissions, student_guardians, guardian_email_verifications,
+    school_notification_settings, notification_templates, notification_preferences,
+    notification_push_devices, academic_years, classes, sections, student_enrollments,
+    attendance_sessions, student_attendance_records, homework_assignments,
+    student_assessment_marks, school_notices, exam_schedules, exam_schedule_papers,
+    result_publications, student_fee_ledgers, fee_structures, fee_payments,
+    fee_payment_reversals TO sms_notification_worker;
+GRANT SELECT, INSERT, UPDATE ON notification_outbox, notifications, notification_deliveries,
+    email_suppressions, email_verification_challenges TO sms_notification_worker;
+GRANT SELECT, UPDATE ON email_verification_invitations, email_verification_reminders,
+    school_sender_identities, school_ses_bindings, school_ses_identities TO sms_notification_worker;
+GRANT SELECT, INSERT ON ses_event_receipts TO sms_notification_worker;
 GRANT INSERT ON audit_logs TO sms_notification_worker;
 """

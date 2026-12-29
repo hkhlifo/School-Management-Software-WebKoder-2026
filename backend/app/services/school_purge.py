@@ -21,7 +21,7 @@ from app.models.tenant import Tenant, TenantStatus
 
 RETAIN = {
     "tenant_billing_invoices", "school_subscription_invoices", "fee_payments",
-    "student_fee_ledgers", "student_fee_assignments", "pos_cash_transactions",
+    "fee_payment_reversals", "student_fee_ledgers", "student_fee_assignments", "pos_cash_transactions",
     "cashier_sessions", "expenses", "payroll_records", "vendor_payments",
     "attendance_audit_logs", "platform_audit_logs",
 }

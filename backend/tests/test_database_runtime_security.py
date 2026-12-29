@@ -42,6 +42,8 @@ from app.models.student_lifecycle import (
 from app.models.tenant import SubscriptionPlan, Tenant
 from app.models.user import User
 
+from notification_schema import add_notification_setting_columns
+
 mig_013 = importlib.import_module("app.db.migrations.013_notification_database_foundation")
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -159,6 +161,7 @@ async def rsec_env():
 
     # Run Migration 013 as migrator_role
     await mig_013.run_migration(database_url=migrator_pg_url)
+    await add_notification_setting_columns(migrator_pg_url)
 
     outbox_migration = importlib.import_module("app.db.migrations.018_outbox_processing")
     outbox_migration_engine = create_async_engine(migrator_pg_url.replace("postgresql://", "postgresql+asyncpg://", 1))

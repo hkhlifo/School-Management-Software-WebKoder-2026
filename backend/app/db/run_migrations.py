@@ -1,4 +1,9 @@
-"""Idempotent ordered runner for numbered asyncpg migrations under app.db.migrations."""
+"""Idempotent ordered runner for numbered asyncpg migrations under app.db.migrations.
+
+    python -m app.db.run_migrations                                      # apply pending
+    python -m app.db.run_migrations --revert 024_school_communications   # undo the latest one
+"""
+import argparse
 import asyncio
 import importlib
 import os
@@ -62,7 +67,26 @@ async def run_all_migrations(session_factory) -> None:
             await record_migration(session, mod_name)
 
 
+async def revert_migration(session_factory, version: str) -> None:
+    """Undo the latest applied migration in one transaction, if it supports that."""
+    async with session_factory() as session:
+        applied = await get_applied_migrations(session)
+    if not applied or version != max(applied):
+        raise SystemExit("Only the latest applied migration can be reverted.")
+    downgrade = getattr(importlib.import_module(f"app.db.migrations.{version}"), "downgrade", None)
+    if downgrade is None:
+        raise SystemExit(f"Migration {version} cannot be reverted.")
+    async with session_factory() as session:
+        async with session.begin():
+            await downgrade(session)
+            await session.execute(text("DELETE FROM schema_migrations WHERE version = :ver"), {"ver": version})
+    print(f"Reverted {version}.")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Apply or revert numbered migrations.")
+    parser.add_argument("--revert", metavar="VERSION")
+    revert = parser.parse_args().revert
     migration_url = resolve_migration_database_url()
     direct_url = migration_url.replace("postgresql+asyncpg://", "postgresql://", 1)
     os.environ["DATABASE_URL"] = direct_url.replace("postgresql://", "postgresql+asyncpg://", 1)
@@ -70,7 +94,10 @@ def main() -> None:
 
     # Older migration modules read the native asyncpg URL when imported.
     os.environ["DATABASE_URL"] = direct_url
-    asyncio.run(run_all_migrations(AsyncSessionLocal))
+    if revert:
+        asyncio.run(revert_migration(AsyncSessionLocal, revert))
+    else:
+        asyncio.run(run_all_migrations(AsyncSessionLocal))
 
 
 if __name__ == "__main__":

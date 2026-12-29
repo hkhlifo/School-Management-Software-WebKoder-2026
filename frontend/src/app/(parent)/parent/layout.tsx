@@ -13,6 +13,7 @@ import {
   School,
   Loader2,
   ListChecks,
+  Mail,
   MessageSquare,
   ShieldCheck,
   Users,
@@ -29,6 +30,7 @@ const NAV_ITEMS = [
   { label: "Results", href: "/parent/results", icon: Award },
   { label: "Fee Invoices", href: "/parent/fees", icon: CreditCard },
   { label: "Communications", href: "/parent/communications", icon: MessageSquare },
+  { label: "Email Preferences", href: "/parent/preferences", icon: Mail },
 ];
 
 export default function ParentLayout({ children }: { children: React.ReactNode }) {

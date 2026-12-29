@@ -89,6 +89,8 @@ from app.services.email_verification_service import (
 from app.services.student_admission import StudentAdmissionService
 from app.services.student_rate_limit import RateLimitExceededError, StudentRateLimitService
 
+from notification_schema import add_notification_setting_columns
+
 mig_013 = importlib.import_module("app.db.migrations.013_notification_database_foundation")
 mig_014 = importlib.import_module("app.db.migrations.014_email_verification_foundation")
 mig_015 = importlib.import_module("app.db.migrations.015_bulk_email_verification_and_invitations")
@@ -322,6 +324,7 @@ async def bulk_pg_env():
 
     # Apply 013, 014, and 015 (verifying 015 idempotency)
     await mig_013.run_migration(database_url=mig_pg_url)
+    await add_notification_setting_columns(mig_pg_url)
 
     outbox_migration = importlib.import_module("app.db.migrations.018_outbox_processing")
     outbox_migration_engine = create_async_engine(mig_pg_url.replace("postgresql://", "postgresql+asyncpg://", 1))

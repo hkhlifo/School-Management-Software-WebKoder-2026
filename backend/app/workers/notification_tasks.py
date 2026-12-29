@@ -33,6 +33,7 @@ from app.services.mock_email_provider import MockEmailProvider
 from app.services.notification_outbox_processor import INVITATION, REMINDER, NotificationOutboxProcessor
 from app.services.payment_confirmation_notifications import PAYMENT_CONFIRMATION, process_payment_confirmations
 from app.services.push_notifications import process_push_simulations
+from app.services.school_emails import process_fanouts, process_fee_scan
 from app.services.verification_reminder_service import VerificationReminderService
 from app.workers.fee_reminders import process_monthly_fee_reminder_page
 from app.workers.settings import WorkerSettings
@@ -164,6 +165,9 @@ async def _outbox(sessions, settings: WorkerSettings, tenant: UUID, school: str,
         payments_processed = await process_payment_confirmations(
             session, school, limit=settings.batch_size, push_enabled=settings.push_enabled,
         )
+    async with sessions.begin() as session:
+        await _validate_scope(session, settings.database, tenant, school)
+        events_expanded = await process_fanouts(session, school) + await process_fee_scan(session, school)
     push_counts = {}
     if settings.push_enabled:
         async with sessions.begin() as session:
@@ -174,6 +178,7 @@ async def _outbox(sessions, settings: WorkerSettings, tenant: UUID, school: str,
         "processed": processed,
         "absences_processed": absences_processed,
         "payments_processed": payments_processed,
+        "events_expanded": events_expanded,
         "held": held,
         "due_age_seconds": queue_age,
         **push_counts,
